@@ -20,6 +20,65 @@ class FtpClientTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             return ftp_client.build_parser().parse_args(["127.0.0.1", *args])
 
+    def make_ftp(self, dirs=None, files=None, dele_response="257 Deleted", dele_error=None):
+        state_dirs = set(dirs or {"/"})
+        state_dirs.add("/")
+        state_files = dict(files or {})
+        commands = []
+
+        def sendcmd(line):
+            commands.append(line)
+            op, _, arg = line.partition(" ")
+            if op == "CWD":
+                if arg in state_dirs:
+                    return "250 OK"
+                raise ftplib.error_perm("550 Not a directory")
+            if op == "MKD":
+                parent = arg.rsplit("/", 1)[0] or "/"
+                if parent not in state_dirs:
+                    raise ftplib.error_perm("550 Missing parent")
+                state_dirs.add(arg)
+                return "257 Created"
+            if op == "DELE":
+                if dele_error is not None:
+                    raise dele_error
+                if arg in state_files:
+                    del state_files[arg]
+                    return dele_response
+                raise ftplib.error_perm("550 File not found")
+            return "200 OK"
+
+        def storbinary(line, source, blocksize=8192, callback=None):
+            commands.append(line)
+            _, _, remote = line.partition(" ")
+            parent = remote.rsplit("/", 1)[0] or "/"
+            if parent not in state_dirs:
+                raise ftplib.error_perm("550 No such directory")
+            chunks = []
+            while chunk := source.read(blocksize):
+                chunks.append(chunk)
+                if callback:
+                    callback(chunk)
+            state_files[remote] = b"".join(chunks)
+            return "226 Transfer complete"
+
+        def retrbinary(line, callback, blocksize=8192):
+            commands.append(line)
+            _, _, remote = line.partition(" ")
+            if remote not in state_files:
+                raise ftplib.error_perm("550 File not found")
+            callback(state_files[remote])
+            return "226 Transfer complete"
+
+        ftp = Mock()
+        ftp.sendcmd.side_effect = sendcmd
+        ftp.storbinary.side_effect = storbinary
+        ftp.retrbinary.side_effect = retrbinary
+        ftp.state_dirs = state_dirs
+        ftp.state_files = state_files
+        ftp.commands = commands
+        return ftp
+
     def test_recursive_delete_rejects_root_aliases(self):
         for path in ("/", "//", "///", "/apps/..", "//apps/.."):
             with self.subTest(path=path), self.assertRaises(SystemExit):
@@ -75,6 +134,142 @@ class FtpClientTests(unittest.TestCase):
     def test_upload_without_verify_does_not_download(self):
         ftp = self.check_upload(b"data", b"unused", verify=False)
         ftp.retrbinary.assert_not_called()
+
+    def test_mkdir_creates_missing_parents_and_prints_ready(self):
+        ftp = self.make_ftp(dirs={"/", "/apps"})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ftp_client.dispatch(ftp, self.parse("mkdir", "/apps/new/sub"), [])
+        self.assertIn("/apps/new", ftp.state_dirs)
+        self.assertIn("/apps/new/sub", ftp.state_dirs)
+        self.assertEqual(
+            [cmd for cmd in ftp.commands if cmd.startswith("MKD ")],
+            ["MKD /apps/new", "MKD /apps/new/sub"],
+        )
+        self.assertIn("Directory ready: /apps/new/sub", output.getvalue())
+
+    def test_upload_mkdir_creates_missing_parent_chain_before_stor(self):
+        ftp = self.make_ftp(dirs={"/"})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"payload")
+            args = self.parse("upload", str(local), "/apps/deploy/v1/app.bin", "--mkdir")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ftp_client.dispatch(ftp, args, [])
+        self.assertEqual(ftp.state_files["/apps/deploy/v1/app.bin"], b"payload")
+        mkd_cmds = [cmd for cmd in ftp.commands if cmd.startswith("MKD ")]
+        self.assertEqual(mkd_cmds, ["MKD /apps", "MKD /apps/deploy", "MKD /apps/deploy/v1"])
+        self.assertLess(
+            ftp.commands.index("MKD /apps/deploy/v1"),
+            ftp.commands.index("STOR /apps/deploy/v1/app.bin"),
+        )
+        self.assertNotIn("Directory ready:", output.getvalue())
+        self.assertIn("Successfully uploaded", output.getvalue())
+
+    def test_upload_mkdir_skips_mkd_when_target_is_in_root(self):
+        ftp = self.make_ftp(dirs={"/"})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"root-payload")
+            args = self.parse("upload", str(local), "/app.bin", "--mkdir")
+            with contextlib.redirect_stdout(io.StringIO()):
+                ftp_client.dispatch(ftp, args, [])
+        self.assertEqual(ftp.state_files["/app.bin"], b"root-payload")
+        self.assertFalse(any(cmd.startswith("MKD ") for cmd in ftp.commands))
+
+    def test_upload_replace_deletes_existing_file_accepting_257_before_stor(self):
+        ftp = self.make_ftp(dirs={"/", "/apps"}, files={"/apps/app.bin": b"old"}, dele_response="257 Deleted")
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"new")
+            args = self.parse("upload", str(local), "/apps/app.bin", "--replace")
+            with contextlib.redirect_stdout(io.StringIO()):
+                ftp_client.dispatch(ftp, args, [])
+        self.assertEqual(ftp.state_files["/apps/app.bin"], b"new")
+        self.assertLess(
+            ftp.commands.index("DELE /apps/app.bin"),
+            ftp.commands.index("STOR /apps/app.bin"),
+        )
+
+    def test_upload_replace_tolerates_missing_remote_file_550(self):
+        ftp = self.make_ftp(dirs={"/", "/apps"}, files={})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"new")
+            args = self.parse("upload", str(local), "/apps/app.bin", "--replace")
+            with contextlib.redirect_stdout(io.StringIO()):
+                ftp_client.dispatch(ftp, args, [])
+        self.assertEqual(ftp.state_files["/apps/app.bin"], b"new")
+        self.assertLess(
+            ftp.commands.index("DELE /apps/app.bin"),
+            ftp.commands.index("STOR /apps/app.bin"),
+        )
+
+    def test_upload_replace_reraises_non_550_perm_error_without_stor(self):
+        ftp = self.make_ftp(
+            dirs={"/", "/apps"},
+            dele_error=ftplib.error_perm("553 Permission denied"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"new")
+            args = self.parse("upload", str(local), "/apps/app.bin", "--replace")
+            with self.assertRaises(ftplib.error_perm):
+                ftp_client.dispatch(ftp, args, [])
+        ftp.storbinary.assert_not_called()
+
+    def test_upload_replace_raises_is_a_directory_without_dele_or_stor(self):
+        ftp = self.make_ftp(dirs={"/", "/apps", "/apps/target"})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"new")
+            args = self.parse("upload", str(local), "/apps/target", "--replace")
+            with self.assertRaises(IsADirectoryError):
+                ftp_client.dispatch(ftp, args, [])
+        self.assertFalse(any(cmd.startswith("DELE ") for cmd in ftp.commands))
+        ftp.storbinary.assert_not_called()
+
+    def test_upload_combines_mkdir_replace_and_verify(self):
+        ftp = self.make_ftp(dirs={"/"})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"v1-data")
+            args_v1 = self.parse("upload", str(local), "/apps/sub/app.bin", "--mkdir", "--replace", "--verify")
+            output_v1 = io.StringIO()
+            with contextlib.redirect_stdout(output_v1):
+                ftp_client.dispatch(ftp, args_v1, [])
+            self.assertEqual(ftp.state_files["/apps/sub/app.bin"], b"v1-data")
+            self.assertIn("Verified SHA-256:", output_v1.getvalue())
+            self.assertNotIn("Directory ready:", output_v1.getvalue())
+
+            ftp.commands.clear()
+            local.write_bytes(b"v2-data")
+            args_v2 = self.parse("upload", str(local), "/apps/sub/app.bin", "--mkdir", "--replace", "--verify")
+            output_v2 = io.StringIO()
+            with contextlib.redirect_stdout(output_v2):
+                ftp_client.dispatch(ftp, args_v2, [])
+        self.assertEqual(ftp.state_files["/apps/sub/app.bin"], b"v2-data")
+        self.assertFalse(any(cmd.startswith("MKD ") for cmd in ftp.commands))
+        self.assertLess(
+            ftp.commands.index("DELE /apps/sub/app.bin"),
+            ftp.commands.index("STOR /apps/sub/app.bin"),
+        )
+        self.assertLess(
+            ftp.commands.index("STOR /apps/sub/app.bin"),
+            ftp.commands.index("RETR /apps/sub/app.bin"),
+        )
+        self.assertIn("Verified SHA-256:", output_v2.getvalue())
+
+    def test_upload_direct_call_remains_backward_compatible(self):
+        ftp = self.make_ftp(dirs={"/", "/apps"})
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory) / "app.bin"
+            local.write_bytes(b"compat")
+            with contextlib.redirect_stdout(io.StringIO()):
+                ftp_client.upload(ftp, str(local), "/apps/app.bin")
+        self.assertEqual(ftp.state_files["/apps/app.bin"], b"compat")
+        self.assertEqual(ftp.commands, ["STOR /apps/app.bin"])
 
     def test_readback_failure_reports_upload_failure_without_success_message(self):
         ftp = Mock()

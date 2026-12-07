@@ -117,11 +117,23 @@ class TransferProgress:
         self.report(time.monotonic(), " done" if success else " failed")
 
 
-def upload(ftp, local_path, remote_path, verify=False, progress=False):
+def upload(ftp, local_path, remote_path, verify=False, progress=False, mkdir=False, replace=False):
     if not os.path.isfile(local_path):
         raise FileNotFoundError(f"local file does not exist: {local_path}")
     local_hash = hashlib.sha256() if verify else None
     with open(local_path, "rb") as source:
+        if mkdir:
+            parent = posixpath.dirname(remote_path)
+            if parent != "/":
+                ensure_dir(ftp, parent)
+        if replace:
+            if is_dir(ftp, remote_path):
+                raise IsADirectoryError(f"remote path is a directory: {remote_path}")
+            try:
+                command(ftp, f"DELE {remote_path}")
+            except ftplib.error_perm as error:
+                if not str(error).startswith("550"):
+                    raise
         total = os.fstat(source.fileno()).st_size
         meter = TransferProgress("upload", total) if progress else None
         def uploaded(block):
@@ -199,12 +211,18 @@ def size(ftp, remote_path):
     print(int(command(ftp, f"SIZE {remote_path}").split()[1]))
 
 
-def mkdir(ftp, remote_path):
+def ensure_dir(ftp, remote_path):
     current = "/"
     for part in remote_path.strip("/").split("/"):
+        if not part:
+            continue
         current = posixpath.join(current, part)
         if not is_dir(ftp, current):
             command(ftp, f"MKD {current}")
+
+
+def mkdir(ftp, remote_path):
+    ensure_dir(ftp, remote_path)
     print(f"Directory ready: {remote_path}")
 
 
@@ -252,7 +270,15 @@ def rmtree(ftp, remote_path, contents_only, dry_run=False):
 
 def dispatch(ftp, args, partials):
     if args.mode == "upload":
-        upload(ftp, args.local_path, args.remote_path, verify=args.verify, progress=args.progress)
+        upload(
+            ftp,
+            args.local_path,
+            args.remote_path,
+            verify=args.verify,
+            progress=args.progress,
+            mkdir=args.mkdir,
+            replace=args.replace,
+        )
     elif args.mode == "download":
         download(ftp, args.remote_path, args.local_path, partials, progress=args.progress)
     elif args.mode == "list":
@@ -346,6 +372,8 @@ def build_parser():
         sub.add_argument("--progress", action="store_true", help="report transfer bytes, elapsed time and speed on stderr")
         if name == "upload":
             sub.add_argument("--verify", action="store_true", help="read back the uploaded file and compare SHA-256")
+            sub.add_argument("--mkdir", action="store_true", help="create missing remote parent directories before upload")
+            sub.add_argument("--replace", action="store_true", help="delete existing remote file before upload")
 
     for name, help_text in (
         ("list", "list directory entries, directories end with /"),

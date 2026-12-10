@@ -27,7 +27,10 @@ class Volume:
             raise ValueError("镜像太小，读不到引导扇区")
         (self.bytes_per_sector, self.sectors_per_cluster, self.reserved, self.num_fats) = struct.unpack_from("<HBHB", bpb, 11)
         self.fat_sectors = struct.unpack_from("<I", bpb, 36)[0]
+        self.ext_flags = struct.unpack_from("<H", bpb, 40)[0]
         self.root_cluster = struct.unpack_from("<I", bpb, 44)[0]
+        self.mirroring_disabled = bool(self.ext_flags & 0x0080)
+        self.active_fat = (self.ext_flags & 0x000F) if self.mirroring_disabled else 0
         total16, = struct.unpack_from("<H", bpb, 19)
         total32, = struct.unpack_from("<I", bpb, 32)
         fat16_size, = struct.unpack_from("<H", bpb, 22)
@@ -53,6 +56,8 @@ class Volume:
             raise ValueError("FAT 容量不足以索引 BPB 声明的数据簇")
         if not 2 <= self.root_cluster < self.entries:
             raise ValueError("根目录起始簇越界")
+        if self.active_fat >= self.num_fats:
+            raise ValueError(f"BPB 活动 FAT 索引越界：FAT#{self.active_fat + 1}")
 
     def fat(self, index=0):
         start = self.fat_start + index * self.fat_bytes
@@ -153,6 +158,8 @@ def check(volume, paths):
     main = fats[0]
     reserved = [i for i in range(2, volume.entries) if main[i] & ~MASK & 0xFFFFFFFF]
     print(f"FAT32：每簇 {volume.cluster_size} 字节，{volume.cluster_count} 簇，{volume.num_fats} 份 FAT")
+    if volume.mirroring_disabled:
+        print(f"BPB 标记为单活动 FAT：FAT#{volume.active_fat + 1}")
     print(f"保留位非零的表项：{len(reserved)}" + (f"，前几项 {reserved[:8]}" if reserved else ""))
     for index in range(1, len(fats)):
         diff = [i for i in range(volume.entries) if fats[index][i] != main[i]]
@@ -184,6 +191,8 @@ def check(volume, paths):
 
 
 def fix(volume, output):
+    if volume.mirroring_disabled and volume.active_fat != 0:
+        raise ValueError(f"BPB 指定活动 FAT 为 FAT#{volume.active_fat + 1}（非 FAT#1），拒绝以 FAT#1 同步其余副本")
     data = bytearray(volume.data)
     clean = [value & MASK for value in volume.fat(0)]
     packed = struct.pack(f"<{volume.entries}I", *clean)

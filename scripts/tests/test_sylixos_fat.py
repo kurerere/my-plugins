@@ -152,6 +152,24 @@ class FatCheckTests(unittest.TestCase):
             code, output = self.run_check(target.read_bytes(), "/BOOT.BIN")
         self.assertEqual(code, 0, output)
 
+    def test_fix_rejects_non_fat1_active_fat(self):
+        image = make_image()
+        struct.pack_into("<H", image, 40, 0x0081)
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder, "in.img"), Path(folder, "out.img")
+            source.write_bytes(image)
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(fat_check.main(["fix", str(source), str(target)]), 2)
+            self.assertFalse(target.exists())
+            self.assertIn("FAT#2", err.getvalue())
+
+    def test_out_of_range_active_fat_is_rejected(self):
+        image = make_image()
+        struct.pack_into("<H", image, 40, 0x0085)
+        with self.assertRaises(ValueError):
+            fat_check.Volume(image)
+
 
 if __name__ == "__main__":
     unittest.main()

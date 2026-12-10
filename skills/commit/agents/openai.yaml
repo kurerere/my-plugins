@@ -1,4 +1,0 @@
-interface:
-  display_name: "Commit"
-  short_description: "按仓库惯例起草 Git 提交信息"
-  default_prompt: "使用 $commit 规范化本次提交信息。"

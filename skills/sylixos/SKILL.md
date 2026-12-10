@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务：板卡操作、手册检索、程序移植、远程 GDB、启动盘排查与制品管理；按任务单跳加载对应参考。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务：板卡操作（Telnet/FTP/ttinyShell）、AcoHub 与离线手册检索、程序移植、远程 GDB、FAT32 启动盘排查与制品管理。
 ---
 
 # SylixOS

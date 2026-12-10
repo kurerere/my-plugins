@@ -39,4 +39,4 @@ AGENTS_SKILLS_DIR=/绝对路径/skills bash scripts/link-agents.sh
 
 - **修改集中管理**：对技能的改动统一在本仓库完成，再更新全局安装，不要在使用这些技能的项目里另留副本。项目特有的地址、构建命令、权限与验收约定，留在对应项目的配置或 `AGENTS.md` 中。
 - **外部环境与资料**：技能安装不包含 IDE、MCP、SDK、调试器、产品手册或虚拟机。SylixOS 本地资料的位置与查询入口见 [手册检索](skills/sylixos/references/docs.md)，更新技能不会迁移这些外部资料。
-- **本地校验**：验证命令见 [AGENTS.md](AGENTS.md)。校验依赖 PyYAML，扫描相关测试还需要 Bash 和 ripgrep（Windows 下可用 `SKILLS_TEST_BASH` 指定 Bash 路径）。缺少依赖时部分测试会跳过，运行后注意查看测试摘要。
+- **本地校验**：验证命令见 [AGENTS.md](AGENTS.md)。校验依赖 PyYAML，软链接脚本测试还需要 Bash（Windows 下可用 `SKILLS_TEST_BASH` 指定 Bash 路径）。缺少依赖时对应测试会跳过，运行后注意查看测试摘要。

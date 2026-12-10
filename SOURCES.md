@@ -4,7 +4,7 @@
 
 - `sylixos` 合并原 `ecs-docs`、`jsre-api`、`sylixos-usage`、`vsoa-docs`、`realevo-stream`、`sylixos-ext-skill`、`sylixos-gdb`、`sylixos-porting`、`armory-usage`。FTP/Telnet 脚本由原技能迁入，后续在本仓库维护。
 - 底层 SylixOS、ECS、JSRE、VSOA、Armory 手册，以及 RealEvo 原适配器不进入公开仓库，原本地资料目录和许可信息保留。
-- Node/V8/libuv 和 sbase/cmd_relic 的移植记录缺少随包发布的完整版本与原始验证资料，作为历史调查线索维护；不能据此声称当前方案已验证。
+- `porting.md` 中的内核与 POSIX 历史移植坑缺少随包发布的完整版本与原始验证资料，仅作为调查线索维护，不能据此声称当前方案已验证。
 - GDB、Shell 和 Armory 中的项目特例作为有条件的参考保留，不是通用默认值。
 - `commit` 合并原 `git-commit`、`ecsd-commit`；`refine-requirements` 原名 `features-full`。名称变化不代表安装器会自动删除旧入口。
 - `tech-docs` 原名 `evidence-first-docs`，起于昇腾 310B CRI/CDI 挂载手册的返工。这些经历提供写作线索，不构成通用措辞规则。

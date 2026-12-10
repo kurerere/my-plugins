@@ -1,6 +1,6 @@
 # SylixOS 移植与平台差异
 
-按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。相关参考见 [board.md](board.md)、[gdb.md](gdb.md)、[armory.md](armory.md) 和 [runtime-cases.md](runtime-cases.md)。
+按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。相关参考见 [board.md](board.md)、[gdb.md](gdb.md) 和 [armory.md](armory.md)。
 
 ## 平台 API 差异核对点
 
@@ -21,11 +21,17 @@
 - 建立只读 `MAP_SHARED` 映射并读入页后，用 `pwrite` 修改同一页，普通读返回新内容而原映射仍返回旧页（新建映射可见新内容），导致依赖映射读元数据的数据库报页状态异常。
 - 绕过方向为改用按需 `pread` 加写后失效页缓存，或堆缓冲加写后 `msync(MS_INVALIDATE)`。
 
-### 内核 `errno` 污染与非阻塞连接（sbase / cmd_relic 线索）
+### 匿名私有映射物理页回收
+
+- 对匿名私有堆区间按原权限重新 `mmap` 可能不触发物理页回收，导致释放统计增加但物理内存仍驻留。
+- 区间归属本进程且内容可丢弃时，连续两次固定地址 `mmap` 可排查为绕过方案。先设 `PROT_NONE` 触发物理页失效与回收，再恢复 `PROT_READ | PROT_WRITE` 保留虚拟地址区间（下次访问缺页装入零页）。套用前须在当前内核验证物理回收与清零保证。
+
+### 内核 `errno` 污染与非阻塞连接
 
 - 历史 `poll` 或 `ppoll` 经 `pselect` 唤醒套接字时，信号量释放路径可能写入线程 `errno`，连接失败路径再将其保存到套接字错误状态（`SO_ERROR`）。
 - 历史内核错误码线索（数值以当前 SDK 为准，代码中用符号常量勿硬编码）：`ERROR_EVENT_FULL = 1503`（事件状态而非连接拒绝）、`ERROR_THREAD_WAIT_TIMEOUT = 506`、`ERROR_EVENT_NULL = 1502`。
 - 诊断时记录每次 `connect`、`poll`/`ppoll`、`getsockopt(SO_ERROR)` 返回值及调用后立即保存的 `errno`、`SO_ERROR` 与就绪事件。仅在复现证据能区分真实网络失败与污染时于套接字路径做最小兼容，保留原始错误。禁止修改通用 `strerror`、`warn`、`err` 或全局 `errno` 转换。
+- 遇就绪但 `SO_ERROR == EINPROGRESS` 时，不要直接判定连接成功。若用 `getpeername` 辅助确认，须实测覆盖成功、拒绝、重置、超时与取消路径，确保失败不被误判。
 
 ### `SOCK_NONBLOCK`、`accept4` 与事件后端
 

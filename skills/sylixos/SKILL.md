@@ -12,7 +12,6 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 | 板卡操作、文件传输、目标 Shell 与脚本 | [board.md](references/board.md) |
 | 文档与手册检索（AcoHub / 本地离线） | [docs.md](references/docs.md) |
 | C/C++ 平台差异与通用移植坑 | [porting.md](references/porting.md) |
-| Node / V8 / libuv / Go 运行时移植历史线索 | [runtime-cases.md](references/runtime-cases.md) |
 | 远程 GDB 调试 | [gdb.md](references/gdb.md) |
 | SD 启动盘与 FAT32 启动失败排查 | [boot-media.md](references/boot-media.md) |
 | Armory 制品管理 / RealEvo-Stream | [armory.md](references/armory.md)、[realevo-stream.md](references/realevo-stream.md) |

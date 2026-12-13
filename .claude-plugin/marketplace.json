@@ -23,6 +23,15 @@
       "skills": [
         "./skills/sylixos"
       ]
+    },
+    {
+      "name": "design",
+      "description": "设计稿与代码双向同步",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/stitch-sync"
+      ]
     }
   ]
 }

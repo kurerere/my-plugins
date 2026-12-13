@@ -1,0 +1,33 @@
+{
+  "projectId": "0000000000000000000",
+  "title": "My App",
+  "projectType": "DESIGN_V2",
+  "deviceType": "DESKTOP",
+  "depsRoot": ".",
+  "devServer": "http://127.0.0.1:3000",
+  "apiServer": "http://127.0.0.1:3001",
+  "proxy": {
+    "authPort": 4310,
+    "anonPort": 4311
+  },
+  "mcp": {
+    "url": "http://127.0.0.1:PORT/mcp"
+  },
+  "auth": {
+    "url": "https://example.com/api/login",
+    "method": "POST",
+    "usernameField": "username",
+    "passwordField": "password",
+    "usernameEnv": "APP_USERNAME",
+    "passwordEnv": "APP_PASSWORD",
+    "language": {
+      "storageKey": "",
+      "value": ""
+    }
+  },
+  "fonts": {
+    "googleFontsUrl": ""
+  },
+  "designFile": "DESIGN.md",
+  "sourceUri": "screens/{slug}/index.html"
+}

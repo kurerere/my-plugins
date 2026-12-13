@@ -29,6 +29,7 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 // puppeteer 从依赖根解析：技能脚本本身不携带 node_modules，使用项目已安装的浏览器驱动。
 // capture.mjs 通过 SNAPSHOT_DEPS_ROOT 传入依赖根（monorepo 的前端子包），默认当前目录。
 import type { Browser, Frame } from 'puppeteer';
@@ -38,10 +39,12 @@ import {
   validateSnapshotUrl,
 } from './snapshot_security.ts';
 
-const depsRoot = process.env.SNAPSHOT_DEPS_ROOT || process.cwd();
-const requireFromProject = createRequire(path.join(depsRoot, 'package.json'));
-const puppeteerModule = requireFromProject('puppeteer');
-const puppeteer = puppeteerModule.default ?? puppeteerModule;
+function loadPuppeteer() {
+  const depsRoot = process.env.SNAPSHOT_DEPS_ROOT || process.cwd();
+  const requireFromProject = createRequire(path.join(depsRoot, 'package.json'));
+  const puppeteerModule = requireFromProject('puppeteer');
+  return puppeteerModule.default ?? puppeteerModule;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -67,6 +70,10 @@ interface Opts {
   allowCrossOriginFrames: boolean;
   failApi: boolean;
   delayApi: number;
+  apiPrefixes: string[];
+  authPrefixes: string[];
+  storage: string | null;
+  extraHeaders: string | null;
   waitUntil: string;
   slug: string | null;
 }
@@ -120,6 +127,10 @@ function parseArgs(): Opts {
     allowCrossOriginFrames: false,
     failApi: false,
     delayApi: 0,
+    apiPrefixes: ['/api/'],
+    authPrefixes: ['/auth/'],
+    storage: null,
+    extraHeaders: null,
     waitUntil: 'networkidle0',
     slug: null,
   };
@@ -183,6 +194,18 @@ function parseArgs(): Opts {
       case '--delay-api':
         opts.delayApi = parseInt(args[++i], 10);
         break;
+      case '--api-prefixes':
+        opts.apiPrefixes = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
+        break;
+      case '--auth-prefixes':
+        opts.authPrefixes = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
+        break;
+      case '--storage':
+        opts.storage = args[++i];
+        break;
+      case '--extra-headers':
+        opts.extraHeaders = args[++i];
+        break;
       case '--wait-until':
         opts.waitUntil = args[++i];
         break;
@@ -210,6 +233,10 @@ Options:
   --timeout       Global timeout in ms (default: 60000)
   --concurrency   Max concurrent resource fetches (default: 6)
   --json          Output machine-readable JSON stats
+  --api-prefixes  Comma-separated API path prefixes for --fail-api/--delay-api (default: /api/)
+  --auth-prefixes Comma-separated auth path prefixes exempted from --fail-api/--delay-api (default: /auth/)
+  --storage       JSON { localStorage?: {...}, sessionStorage?: {...} } injected before navigation
+  --extra-headers JSON object of HTTP headers applied to requests
   --wait-until    Navigation wait condition (default: networkidle0)
   --slug          Surface slug used in step failure messages (default: output basename)
   --allow-cross-origin-frames
@@ -336,6 +363,7 @@ async function snapshot(opts: Opts): Promise<void> {
 
     // ----- Launch browser -----
     console.log('🚀 Launching browser...');
+    const puppeteer = loadPuppeteer();
     browser = await launchBrowserWithSandboxFallback(
       (args) => puppeteer.launch({ headless: true, args }),
       [`--window-size=${width},${height}`],
@@ -344,9 +372,29 @@ async function snapshot(opts: Opts): Promise<void> {
     const page = await browser.newPage();
     await page.setViewport({ width, height });
 
+    if (opts.extraHeaders) {
+      await page.setExtraHTTPHeaders(JSON.parse(opts.extraHeaders));
+    }
+
+    if (opts.storage) {
+      const storageSpec = JSON.parse(opts.storage);
+      await page.evaluateOnNewDocument((spec: { localStorage?: Record<string, string>; sessionStorage?: Record<string, string> }) => {
+        try {
+          for (const [k, v] of Object.entries(spec.localStorage || {})) {
+            window.localStorage.setItem(k, String(v));
+          }
+          for (const [k, v] of Object.entries(spec.sessionStorage || {})) {
+            window.sessionStorage.setItem(k, String(v));
+          }
+        } catch {
+          // ignore storage errors on opaque origins
+        }
+      }, storageSpec);
+    }
+
     if (opts.failApi) {
-      // 模拟接口故障：仅拒绝 fetch 的 /api 请求，避免拦截器影响页面自身资源。
-      await page.evaluateOnNewDocument(() => {
+      // 模拟接口故障：仅拒绝匹配 apiPrefixes 且不匹配 authPrefixes 的请求，避免影响认证与页面静态资源。
+      await page.evaluateOnNewDocument((apiList: string[], authList: string[]) => {
         const original = window.fetch.bind(window);
         window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
           const url =
@@ -355,17 +403,19 @@ async function snapshot(opts: Opts): Promise<void> {
               : input instanceof URL
                 ? input.href
                 : input.url;
-          if (url.includes('/api/') && !url.includes('/auth/')) {
+          const isApi = apiList.some((p) => url.includes(p));
+          const isAuth = authList.some((p) => url.includes(p));
+          if (isApi && !isAuth) {
             return Promise.reject(new TypeError('Failed to fetch'));
           }
           return original(input as RequestInfo, init);
         };
-      });
+      }, opts.apiPrefixes, opts.authPrefixes);
     }
 
     if (opts.delayApi > 0) {
       // 模拟接口迟滞：数据请求延迟返回，用于抓取加载中界面。
-      await page.evaluateOnNewDocument((delay: number) => {
+      await page.evaluateOnNewDocument((delay: number, apiList: string[], authList: string[]) => {
         const original = window.fetch.bind(window);
         window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
           const url =
@@ -374,14 +424,16 @@ async function snapshot(opts: Opts): Promise<void> {
               : input instanceof URL
                 ? input.href
                 : input.url;
-          if (url.includes('/api/') && !url.includes('/auth/')) {
+          const isApi = apiList.some((p) => url.includes(p));
+          const isAuth = authList.some((p) => url.includes(p));
+          if (isApi && !isAuth) {
             return new Promise((resolve) => {
               setTimeout(() => resolve(original(input as RequestInfo, init)), delay);
             });
           }
           return original(input as RequestInfo, init);
         };
-      }, opts.delayApi);
+      }, opts.delayApi, opts.apiPrefixes, opts.authPrefixes);
     }
 
     // Forward browser console logs to Node.js
@@ -433,7 +485,7 @@ async function snapshot(opts: Opts): Promise<void> {
       try {
         const path = await import('path');
         const authPath = path.resolve(process.cwd(), opts.authScript);
-        const authModule = await import(authPath);
+        const authModule = await import(pathToFileURL(authPath).href);
         const authFn = authModule.default || authModule;
         if (typeof authFn === 'function') {
           await authFn(page);

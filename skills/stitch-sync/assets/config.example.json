@@ -3,20 +3,26 @@
   "title": "My App",
   "projectType": "DESIGN_V2",
   "deviceType": "DESKTOP",
+  "routeMode": "history",
   "depsRoot": ".",
-  "devServer": "http://127.0.0.1:3000",
+  "devServer": "http://127.0.0.1:5173",
   "apiServer": "http://127.0.0.1:3001",
+  "apiPrefixes": ["/api"],
+  "authPrefixes": ["/auth"],
   "proxy": {
     "authPort": 4310,
     "anonPort": 4311
   },
   "auth": {
+    "mode": "cookie",
     "url": "https://example.com/api/login",
     "method": "POST",
     "usernameField": "username",
     "passwordField": "password",
     "usernameEnv": "APP_USERNAME",
     "passwordEnv": "APP_PASSWORD",
+    "tokenPath": "data.token",
+    "storageKey": "access_token",
     "language": {
       "storageKey": "",
       "value": ""
@@ -26,5 +32,9 @@
     "googleFontsUrl": ""
   },
   "designFile": "DESIGN.md",
+  "designTokens": [
+    "src/index.css",
+    "tailwind.config.ts"
+  ],
   "sourceUri": "screens/{slug}/index.html"
 }

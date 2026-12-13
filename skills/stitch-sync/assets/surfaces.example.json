@@ -3,13 +3,15 @@
     "slug": "dashboard",
     "title": "工作台",
     "category": "page",
-    "route": "dashboard"
+    "route": "dashboard",
+    "localComponent": "src/pages/DashboardPage.tsx"
   },
   {
     "slug": "dialog-create-user",
     "title": "新增用户弹窗",
     "category": "dialog",
     "route": "users",
+    "localComponent": "src/components/CreateUserDialog.tsx",
     "steps": [{ "clickText": "新增用户" }, { "wait": 400 }]
   },
   {
@@ -17,6 +19,7 @@
     "title": "工作台接口故障",
     "category": "state",
     "route": "dashboard",
+    "localComponent": "src/pages/DashboardPage.tsx",
     "failApi": true
   },
   {
@@ -24,6 +27,7 @@
     "title": "工作台加载中",
     "category": "state",
     "route": "dashboard",
+    "localComponent": "src/pages/DashboardPage.tsx",
     "delayApi": 8000,
     "waitUntil": "domcontentloaded"
   }

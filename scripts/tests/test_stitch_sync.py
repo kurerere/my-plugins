@@ -436,6 +436,210 @@ try {{
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("PROXY_OK", res.stdout)
 
+    def test_mcp_client_json_with_data_uri_and_strong_etag_publish(self):
+        proj = self.work / "mcp-app"
+        (proj / ".stitch/designs").mkdir(parents=True)
+        (proj / "DESIGN.md").write_text("# Design\n\n- `--primary`: `#2563eb`\n", encoding="utf-8")
+        (proj / ".stitch/config.json").write_text(
+            json.dumps(
+                {
+                    "projectId": "123456",
+                    "depsRoot": ".",
+                    "devServer": "http://127.0.0.1:5173",
+                    "designFile": "DESIGN.md",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (proj / ".stitch/surfaces.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "slug": "dashboard",
+                        "title": "工作台",
+                        "category": "page",
+                        "route": "dashboard",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        dash_html = "<!doctype html><html><head><title>Dash</title></head><body><h1>Dash v2</h1></body></html>"
+        (proj / ".stitch/designs/dashboard.html").write_text(dash_html, encoding="utf-8")
+        (proj / ".stitch/metadata.json").write_text(
+            json.dumps(
+                {
+                    "projectId": "123456",
+                    "designSystem": {
+                        "sourceFile": "DESIGN.md",
+                        "sourceUri": "DESIGN.md",
+                        "etag": "etag_ds_1",
+                        "canvasNodeId": "node_ds",
+                    },
+                    "screens": [
+                        {
+                            "slug": "dashboard",
+                            "sourceUri": "screens/dashboard/index.html",
+                            "canvasNodeId": "node_dash",
+                            "canvas": {"x": 0, "y": 400, "width": 1440, "height": 900},
+                            "file": {"etag": "etag_dash_1", "bytes": 80},
+                        }
+                    ],
+                    "overlays": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Plan mode emits quoted Strong ETags
+        plan_res = self.run_node(
+            [str(SCRIPTS_DIR / "publish.mjs"), "--plan", "--design", "--no-measure"],
+            cwd=proj,
+            check=False,
+        )
+        self.assertEqual(plan_res.returncode, 0, plan_res.stderr + plan_res.stdout)
+        plan = json.loads((proj / ".stitch/cache/push-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["fileSaveBatches"][0][0]["etag"], '"etag_dash_1"')
+        self.assertEqual(plan["designSystem"]["fileSave"]["files"][0]["etag"], '"etag_ds_1"')
+
+        # 2. Direct MCP mode + parseJsonRpcResponse unit check against JSON with data: URI
+        driver = self.work / "mcp_driver.mjs"
+        driver.write_text(
+            f"""
+import assert from 'node:assert/strict'
+import {{ spawn }} from 'node:child_process'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import {{ pathToFileURL }} from 'node:url'
+
+const mcpMod = await import(pathToFileURL(path.join({json.dumps(str(SCRIPTS_DIR))}, 'lib/mcp-client.mjs')).href)
+
+// Unit checks for parseJsonRpcResponse
+const iconJson = JSON.stringify({{
+  jsonrpc: '2.0',
+  id: 2,
+  result: {{ tools: [{{ name: 'stitch__file_save', icons: [{{ src: 'data:image/png;base64,iVBORw0' }}] }}] }},
+}})
+assert.equal(mcpMod.parseJsonRpcResponse(iconJson, 2, 'application/json; charset=utf-8').result.tools[0].name, 'stitch__file_save')
+assert.equal(mcpMod.parseJsonRpcResponse(iconJson, 2, '').result.tools[0].name, 'stitch__file_save')
+
+const ssePayload = [
+  'event: message',
+  'data: {{"jsonrpc":"2.0","id":1,',
+  'data: "result":{{"ok":false}}}}',
+  '',
+  'data: {{"jsonrpc":"2.0","id":2,"result":{{"ok":true}}}}',
+  '',
+].join('\\n')
+assert.equal(mcpMod.parseJsonRpcResponse(ssePayload, 2, 'text/event-stream').result.ok, true)
+
+const seenSaveEtags = []
+const server = http.createServer((req, res) => {{
+  let raw = ''
+  req.on('data', (c) => {{ raw += c }})
+  req.on('end', () => {{
+    const msg = JSON.parse(raw || '{{}}')
+    const respondJson = (result) => {{
+      res.writeHead(200, {{
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': 'sess-1',
+      }})
+      res.end(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result }}))
+    }}
+    if (msg.method === 'initialize') return respondJson({{ protocolVersion: '2025-06-18', capabilities: {{}} }})
+    if (msg.method === 'notifications/initialized') {{
+      res.writeHead(204)
+      res.end()
+      return
+    }}
+    if (msg.method === 'tools/list') {{
+      return respondJson({{
+        tools: [
+          {{ name: 'stitch__file_list', icons: [{{ src: 'data:image/png;base64,AAAA' }}] }},
+          {{ name: 'stitch__canvas_list' }},
+          {{ name: 'stitch__file_save' }},
+        ],
+      }})
+    }}
+    if (msg.method === 'tools/call') {{
+      const name = msg.params?.name
+      const args = msg.params?.arguments || {{}}
+      if (name === 'stitch__canvas_list') {{
+        return respondJson({{
+          content: [{{ type: 'text', text: JSON.stringify({{ canvasNodes: [
+            {{ name: 'projects/123456/canvasNodes/node_dash', sourceType: 'SCREEN', sourceUri: 'screens/dashboard/index.html' }},
+            {{ name: 'projects/123456/canvasNodes/node_ds', sourceType: 'DESIGN_SYSTEM', sourceUri: 'DESIGN.md' }},
+          ] }}) }}],
+        }})
+      }}
+      if (name === 'stitch__file_list') {{
+        return respondJson({{
+          content: [{{ type: 'text', text: JSON.stringify({{ entries: [
+            {{ path: 'screens/dashboard/index.html', etag: '"etag_dash_1"' }},
+            {{ path: 'DESIGN.md', etag: '"etag_ds_1"' }},
+          ] }}) }}],
+        }})
+      }}
+      if (name === 'stitch__file_save') {{
+        const f = args.files?.[0] || {{}}
+        seenSaveEtags.push({{ path: f.path, etag: f.etag }})
+        const expected = f.path === 'DESIGN.md' ? '"etag_ds_1"' : '"etag_dash_1"'
+        if (f.etag !== expected) {{
+          return respondJson({{
+            isError: true,
+            content: [{{ type: 'text', text: `Etag mismatch: got ${{f.etag}} want ${{expected}}` }}],
+          }})
+        }}
+        const nextEtag = f.path === 'DESIGN.md' ? '"etag_ds_2"' : '"etag_dash_2"'
+        return respondJson({{
+          content: [{{ type: 'text', text: JSON.stringify({{ fileEntries: [
+            {{ path: f.path, etag: nextEtag, contentSizeBytes: Buffer.byteLength(f.content || '', 'utf8') }},
+          ] }}) }}],
+        }})
+      }}
+    }}
+    res.writeHead(404)
+    res.end()
+  }})
+}})
+
+await new Promise((r) => server.listen(0, '127.0.0.1', r))
+const port = server.address().port
+try {{
+  const exitCode = await new Promise((resolve) => {{
+    const child = spawn('node', [path.join({json.dumps(str(SCRIPTS_DIR))}, 'publish.mjs'), '--design', '--no-measure'], {{
+      cwd: {json.dumps(str(proj))},
+      env: {{ ...process.env, STITCH_MCP_URL: `http://127.0.0.1:${{port}}/mcp` }},
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }})
+    let out = ''
+    child.stdout.on('data', (d) => {{ out += d }})
+    child.stderr.on('data', (d) => {{ out += d }})
+    child.on('exit', (code) => {{
+      if (code !== 0) console.error(out)
+      resolve(code)
+    }})
+  }})
+  assert.equal(exitCode, 0)
+  assert.deepEqual(seenSaveEtags, [
+    {{ path: 'screens/dashboard/index.html', etag: '"etag_dash_1"' }},
+    {{ path: 'DESIGN.md', etag: '"etag_ds_1"' }},
+  ])
+  const meta = JSON.parse(fs.readFileSync(path.join({json.dumps(str(proj))}, '.stitch/metadata.json'), 'utf8'))
+  assert.equal(meta.screens[0].file.etag, 'etag_dash_2')
+  assert.equal(meta.designSystem.etag, 'etag_ds_2')
+  console.log('MCP_STRONG_ETAG_OK')
+}} finally {{
+  server.close()
+}}
+""",
+            encoding="utf-8",
+        )
+        res = self.run_node([str(driver)], check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("MCP_STRONG_ETAG_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

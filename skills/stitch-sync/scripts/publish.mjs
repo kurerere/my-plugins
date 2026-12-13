@@ -77,6 +77,13 @@ if (!projectId) {
 
 const { bySlug: oldBySlug } = indexMetadata(old)
 const cleanEtag = (e) => (e ? String(e).replaceAll('"', '') : undefined)
+const strongEtag = (e) => {
+    if (!e) return undefined
+    const raw = String(e).trim()
+    if (!raw) return undefined
+    if (/^(?:W\/)?".*"$/.test(raw)) return raw
+    return `"${raw.replaceAll('"', '')}"`
+}
 
 const preparedDir = path.join(cacheDir, 'prepared')
 const baselinesDir = path.join(cacheDir, 'baselines')
@@ -319,11 +326,13 @@ for (const s of targets) {
     const oldEntry = oldBySlug.get(s.slug)
     const remoteFile = remoteFileByPath.get(sourceUri)
 
-    if (!force && remoteFile?.etag && oldEntry?.file?.etag && remoteFile.etag !== oldEntry.file.etag) {
+    const baseEtag = cleanEtag(oldEntry?.file?.etag)
+
+    if (!force && remoteFile?.etag && baseEtag && remoteFile.etag !== baseEtag) {
         conflicts.push({
             slug: s.slug,
             sourceUri,
-            baselineEtag: oldEntry.file.etag,
+            baselineEtag: baseEtag,
             remoteEtag: remoteFile.etag,
             reason: '远端 Stitch 文件已更新，直接上传将覆盖设计改动；请先执行 sync-pull.mjs diff 或传 --force',
         })
@@ -475,11 +484,12 @@ if (withDesign) {
     const content = fs.readFileSync(designFile, 'utf8')
     const designPath = path.relative(root, designFile).split(path.sep).join('/')
     const remoteDesign = remoteFileByPath.get(designPath)
-    if (!force && remoteDesign?.etag && old.designSystem?.etag && remoteDesign.etag !== old.designSystem.etag) {
+    const baseDsEtag = cleanEtag(old.designSystem?.etag)
+    if (!force && remoteDesign?.etag && baseDsEtag && remoteDesign.etag !== baseDsEtag) {
         conflicts.push({
             slug: 'DESIGN_SYSTEM',
             sourceUri: designPath,
-            baselineEtag: old.designSystem.etag,
+            baselineEtag: baseDsEtag,
             remoteEtag: remoteDesign.etag,
             reason: '远端 DESIGN.md 已变更，请先比对或传 --force',
         })
@@ -499,7 +509,7 @@ if (withDesign) {
                         path: designPath,
                         mimeType: 'text/markdown',
                         localFile: designFile,
-                        ...(!force && old.designSystem?.etag ? { etag: old.designSystem.etag } : {}),
+                        ...(!force && baseDsEtag ? { etag: strongEtag(baseDsEtag) } : {}),
                     },
                 ],
             },
@@ -534,7 +544,7 @@ if (!useDirectMcp) {
             preparedFile: t.preparedFile,
             bytes: t.bytes,
             sha256: t.sha256,
-            ...(!force && t.oldEntry?.file?.etag ? { etag: t.oldEntry.file.etag } : {}),
+            ...(!force && t.oldEntry?.file?.etag ? { etag: strongEtag(t.oldEntry.file.etag) } : {}),
         })
         batchBytes += t.bytes
     }
@@ -602,7 +612,7 @@ for (const [i, t] of preparedTargets.entries()) {
         path: t.sourceUri,
         content: t.html,
         mimeType: 'text/html',
-        ...(!force && t.oldEntry?.file?.etag ? { etag: t.oldEntry.file.etag } : {}),
+        ...(!force && t.oldEntry?.file?.etag ? { etag: strongEtag(t.oldEntry.file.etag) } : {}),
     }
     const saved = await client.call('file_save', {
         projectId: `projects/${projectId}`,

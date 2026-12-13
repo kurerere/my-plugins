@@ -24,10 +24,12 @@ const ALWAYS_IDEMPOTENT = new Set([
     'comment_list_threads',
 ])
 
-function parseJsonRpcResponse(rawText, expectedId) {
+export function parseJsonRpcResponse(rawText, expectedId, contentType = '') {
     const text = String(rawText || '').trim()
     if (!text) return {}
-    if (!text.includes('data:')) {
+    const ct = String(contentType || '').toLowerCase()
+    const looksLikeJson = text.startsWith('{') || text.startsWith('[')
+    if (ct.includes('application/json') || (!ct.includes('text/event-stream') && looksLikeJson)) {
         return JSON.parse(text)
     }
     const messages = []
@@ -56,6 +58,9 @@ function parseJsonRpcResponse(rawText, expectedId) {
                 // 忽略尾部非 JSON 负载
             }
         }
+    }
+    if (messages.length === 0 && looksLikeJson) {
+        return JSON.parse(text)
     }
     if (expectedId !== undefined) {
         const matched = messages.find((m) => m && m.id === expectedId)
@@ -102,7 +107,7 @@ export function createMcpClient(mcpUrl) {
         if (!res.ok) {
             throw new Error(`MCP HTTP ${res.status}: ${text.slice(0, 200)}`)
         }
-        return parseJsonRpcResponse(text, payload.id)
+        return parseJsonRpcResponse(text, payload.id, res.headers.get('content-type') || '')
     }
 
     async function connect() {

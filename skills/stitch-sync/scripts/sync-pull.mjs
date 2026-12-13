@@ -75,6 +75,7 @@ function parseFileEntries(raw) {
         : raw?.entries || raw?.files || raw?.fileEntries || []
     const map = new Map()
     for (const item of list) {
+        if (item?.isDirectory) continue
         const p = item?.path || item?.sourceUri
         if (!p) continue
         map.set(p, {
@@ -96,7 +97,7 @@ async function fetchRemoteFileList(client) {
             pageSize: 200,
             ...(pageToken ? { pageToken } : {}),
         })
-        all.push(...(res.entries || res.files || []))
+        all.push(...(res.entries || res.files || res.fileEntries || []))
         pageToken = res.nextPageToken
     } while (pageToken)
     return parseFileEntries(all)

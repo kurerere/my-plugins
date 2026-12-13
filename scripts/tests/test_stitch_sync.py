@@ -535,6 +535,8 @@ const ssePayload = [
 assert.equal(mcpMod.parseJsonRpcResponse(ssePayload, 2, 'text/event-stream').result.ok, true)
 
 const seenSaveEtags = []
+let currentDashEtag = '"etag_dash_1"'
+let currentDsEtag = '"etag_ds_1"'
 const server = http.createServer((req, res) => {{
   let raw = ''
   req.on('data', (c) => {{ raw += c }})
@@ -575,9 +577,10 @@ const server = http.createServer((req, res) => {{
       }}
       if (name === 'stitch__file_list') {{
         return respondJson({{
-          content: [{{ type: 'text', text: JSON.stringify({{ entries: [
-            {{ path: 'screens/dashboard/index.html', etag: '"etag_dash_1"' }},
-            {{ path: 'DESIGN.md', etag: '"etag_ds_1"' }},
+          content: [{{ type: 'text', text: JSON.stringify({{ fileEntries: [
+            {{ path: 'screens/dashboard', mimeType: 'inode/directory', isDirectory: true }},
+            {{ path: 'screens/dashboard/index.html', etag: currentDashEtag }},
+            {{ path: 'DESIGN.md', etag: currentDsEtag }},
           ] }}) }}],
         }})
       }}
@@ -592,6 +595,8 @@ const server = http.createServer((req, res) => {{
           }})
         }}
         const nextEtag = f.path === 'DESIGN.md' ? '"etag_ds_2"' : '"etag_dash_2"'
+        if (f.path === 'DESIGN.md') currentDsEtag = nextEtag
+        else currentDashEtag = nextEtag
         return respondJson({{
           content: [{{ type: 'text', text: JSON.stringify({{ fileEntries: [
             {{ path: f.path, etag: nextEtag, contentSizeBytes: Buffer.byteLength(f.content || '', 'utf8') }},
@@ -629,6 +634,24 @@ try {{
   const meta = JSON.parse(fs.readFileSync(path.join({json.dumps(str(proj))}, '.stitch/metadata.json'), 'utf8'))
   assert.equal(meta.screens[0].file.etag, 'etag_dash_2')
   assert.equal(meta.designSystem.etag, 'etag_ds_2')
+
+  const statusResult = await new Promise((resolve) => {{
+    const child = spawn('node', [path.join({json.dumps(str(SCRIPTS_DIR))}, 'sync-pull.mjs'), 'status', '--json'], {{
+      cwd: {json.dumps(str(proj))},
+      env: {{ ...process.env, STITCH_MCP_URL: `http://127.0.0.1:${{port}}/mcp` }},
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }})
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (d) => {{ stdout += d }})
+    child.stderr.on('data', (d) => {{ stderr += d }})
+    child.on('exit', (code) => resolve({{ code, stdout, stderr }}))
+  }})
+  assert.equal(statusResult.code, 0, statusResult.stderr)
+  const st = JSON.parse(statusResult.stdout)
+  assert.equal(st.items.find((x) => x.slug === 'dashboard')?.state, 'in-sync')
+  assert.equal(st.designSystem?.state, 'in-sync')
+  assert.equal(st.items.some((x) => x.sourceUri === 'screens/dashboard'), false)
   console.log('MCP_STRONG_ETAG_OK')
 }} finally {{
   server.close()

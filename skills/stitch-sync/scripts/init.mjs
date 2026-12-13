@@ -4,9 +4,9 @@
 //   --api-server <url>        后端地址；默认与 dev-server 相同
 //   --deps-root <dir>         安装 puppeteer 的目录；不传时自动探测
 //   --design-file <path>      设计系统文件；不传时探测 .stitch/DESIGN.md 或 DESIGN.md
-//   --mcp-url <url>           Stitch MCP 端点；也可用环境变量 STITCH_MCP_URL
-//   --auth-url <url>          登录接口；提供后代理可自动登录
+//   --auth-url <url>          项目登录接口；提供后代理可自动登录
 //   --force                   覆盖已有 config.json
+// Stitch MCP 与其凭证由宿主负责，本脚本不写入任何 MCP 配置。
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
@@ -86,7 +86,6 @@ if (!devServer) {
 const apiServer = arg('--api-server') || devServer
 const depsRoot = arg('--deps-root') || path.relative(root, findDepsRoot(root) || root) || '.'
 const designFile = arg('--design-file') ?? detectDesignFile()
-const mcpUrl = arg('--mcp-url') || process.env.STITCH_MCP_URL || ''
 const authUrl = arg('--auth-url') || ''
 
 const authPort = await freePort(4310)
@@ -101,7 +100,6 @@ const config = {
     devServer,
     apiServer,
     proxy: { authPort, anonPort },
-    mcp: { url: mcpUrl },
     ...(designFile ? { designFile } : {}),
 }
 if (authUrl) {
@@ -140,7 +138,7 @@ if (!fs.existsSync(readmeFile)) {
         readmeFile,
         `# Stitch 同步数据
 
-- \`config.json\`：项目配置（地址、端口、认证、MCP 端点），含凭据引用，不入库
+- \`config.json\`：项目配置（地址、端口、项目登录、依赖根），含凭据引用，不入库
 - \`surfaces.json\`：界面清单，抓取与上传的依据
 - \`metadata.json\`：Stitch 项目与界面标识、etag 基线
 - \`designs/\`：本地快照缓存，不入库
@@ -162,6 +160,6 @@ console.log(`已初始化 ${dir}`)
 console.log(`  配置：${configFile}`)
 console.log(`  界面清单：${surfacesFile}`)
 console.log(`  依赖根：${path.resolve(root, config.depsRoot)}`)
-if (!mcpUrl) console.log('  提示：未配置 MCP 端点，运行 publish 前设置 mcp.url 或 STITCH_MCP_URL')
-if (!authUrl) console.log('  提示：未配置登录接口，代理将只透传；可用 AUTH_COOKIE 注入登录态')
+if (!authUrl) console.log('  提示：未配置项目登录接口，代理将只透传；可用 AUTH_COOKIE 注入登录态')
+console.log('  Stitch MCP 与凭证由宿主提供，本技能不写入配置')
 console.log('下一步：补充 surfaces.json，启动开发环境，然后运行 capture.mjs')

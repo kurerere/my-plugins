@@ -1,5 +1,5 @@
 // 上传界面快照到 Stitch，并刷新 .stitch/metadata.json 基线。
-// 前置：Magpie MCP 中枢暴露 stitch 工具（或设置 STITCH_MCP_URL 直连端点）。
+// 前置：宿主已配置 Stitch MCP 与凭证，并以 STITCH_MCP_URL 提供端点；本技能不负责 MCP 配置。
 // 用法（在项目根或任意子目录执行）：
 //   node ~/.claude/skills/stitch-sync/scripts/publish.mjs [slug...] [--design] [--shots 目录] [--dry-run]
 import fs from 'node:fs'
@@ -55,10 +55,9 @@ const sourceUriOf = (s) => {
 const widthOf = (s) =>
     s.viewport === config.canvas.mobileViewport ? config.canvas.mobileWidth : config.canvas.defaultWidth
 
-// MCP 端点由项目配置或 STITCH_MCP_URL 提供；技能不假设具体网关。
-const CANDIDATES = mcpUrl ? [mcpUrl] : []
-if (!CANDIDATES.length && !dryRun) {
-    console.error('未配置 Stitch MCP 端点：设置 STITCH_MCP_URL 或在 .stitch/config.json 填写 mcp.url')
+// Stitch MCP 由宿主提供，技能只读取宿主注入的端点，不写入配置、不管理凭证。
+if (!mcpUrl && !dryRun) {
+    console.error('未配置 Stitch MCP：请由宿主提供 STITCH_MCP_URL；技能不负责 MCP 与凭证配置')
     process.exit(1)
 }
 let URL
@@ -78,35 +77,48 @@ const post = async (payload) => {
     const line = text.split('\n').find((l) => l.startsWith('data: '))
     return JSON.parse(line ? line.slice(6) : text)
 }
+// MCP 工具名由宿主决定，按后缀解析，避免绑定某个网关的命名前缀。
+const tools = new Map()
 async function connect() {
-    for (const candidate of CANDIDATES) {
-        URL = candidate
-        sid = null
-        try {
-            await post({
-                jsonrpc: '2.0',
-                id: 1,
-                method: 'initialize',
-                params: {
-                    protocolVersion: '2025-06-18',
-                    capabilities: {},
-                    clientInfo: { name: 'stitch-sync', version: '1' },
-                },
-            })
-            await post({ jsonrpc: '2.0', method: 'notifications/initialized' }).catch(() => {})
-            const listed = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
-            const names = (listed.result?.tools || []).map((tool) => tool.name)
-            if (names.includes('stitch__file_save')) return
-        } catch {
-            // 换下一个身份
-        }
-        URL = undefined
+    URL = mcpUrl
+    sid = null
+    await post({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'stitch-sync', version: '1' },
+        },
+    })
+    await post({ jsonrpc: '2.0', method: 'notifications/initialized' }).catch(() => {})
+    const names = []
+    let cursor
+    do {
+        const listed = await post({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/list',
+            params: cursor ? { cursor } : {},
+        })
+        names.push(...(listed.result?.tools || []).map((tool) => tool.name))
+        cursor = listed.result?.nextCursor
+    } while (cursor)
+    for (const base of ['file_save', 'canvas_list', 'canvas_add', 'file_get']) {
+        const found = names.find((name) => name === base || name.endsWith(`__${base}`))
+        if (found) tools.set(base, found)
     }
-    throw new Error('未找到暴露 stitch__file_save 的 Magpie MCP 中枢身份')
+    if (!tools.has('file_save')) throw new Error(`Stitch MCP 未暴露 file_save：${URL}`)
 }
 let rid = 10
 const callOnce = async (name, arguments_) => {
-    const res = await post({ jsonrpc: '2.0', id: ++rid, method: 'tools/call', params: { name, arguments: arguments_ } })
+    const res = await post({
+        jsonrpc: '2.0',
+        id: ++rid,
+        method: 'tools/call',
+        params: { name: tools.get(name) || name, arguments: arguments_ },
+    })
     if (res.error) throw new Error(`${name}: ${JSON.stringify(res.error)}`)
     const text = (res.result?.content || [])
         .filter((c) => c.type === 'text')
@@ -116,7 +128,7 @@ const callOnce = async (name, arguments_) => {
 }
 // 上游偶发 503：file_save 幂等，可重试；canvas_add 非幂等，失败交给人工重跑。
 const call = async (name, arguments_) => {
-    const attempts = name === 'stitch__file_save' ? 5 : 1
+    const attempts = name === 'file_save' ? 5 : 1
     let last
     for (let i = 1; i <= attempts; i++) {
         try {
@@ -151,7 +163,7 @@ if (!dryRun) {
     // 已存在的画布节点按 sourceUri 复用，避免重复上传时叠加副本
     let pageToken
     do {
-        const page = await call('stitch__canvas_list', {
+        const page = await call('canvas_list', {
             projectId: `projects/${projectId}`,
             pageSize: 100,
             ...(pageToken ? { pageToken } : {}),
@@ -238,7 +250,7 @@ for (const [i, s] of targets.entries()) {
     }
     const html = ensureFontLink(stripFonts(fs.readFileSync(shot, 'utf8')))
     const sourceUri = sourceUriOf(s)
-    const saved = await call('stitch__file_save', {
+    const saved = await call('file_save', {
         projectId: `projects/${projectId}`,
         files: [{ path: sourceUri, content: html, mimeType: 'text/html' }],
     })
@@ -250,7 +262,7 @@ for (const [i, s] of targets.entries()) {
         (reused ? { x: reused.x, y: reused.y, width: reused.width, height: reused.height } : null)
     if (!node) {
         const layout = pageLayout.get(s.slug) || overlayLayout.get(s.slug)
-        const added = await call('stitch__canvas_add', {
+        const added = await call('canvas_add', {
             projectId: `projects/${projectId}`,
             sourceUri,
             sourceType: 'SCREEN',
@@ -331,11 +343,11 @@ if (withDesign) {
     }
     const content = fs.readFileSync(designFile, 'utf8')
     const designPath = path.relative(root, designFile).split(path.sep).join('/')
-    await call('stitch__file_save', {
+    await call('file_save', {
         projectId: `projects/${projectId}`,
         files: [{ path: designPath, content, mimeType: 'text/markdown' }],
     })
-    const saved = await call('stitch__file_get', { projectId: `projects/${projectId}`, paths: [designPath] })
+    const saved = await call('file_get', { projectId: `projects/${projectId}`, paths: [designPath] })
     const file = saved.fileEntries?.[0]
     meta.designSystem = {
         ...(old.designSystem || {}),

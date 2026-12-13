@@ -1,5 +1,6 @@
 // 项目配置加载。所有项目级数据统一放在仓库根的 .stitch/ 目录（Stitch 官方约定）。
-// 这里只保留技能行为参数；项目地址、端口、认证、依赖根、MCP 端点一律由 .stitch/config.json 提供。
+// 这里只保留技能行为参数；项目地址、端口、登录配置、依赖根由 .stitch/config.json 提供。
+// Stitch MCP 与凭证由宿主负责，技能只读取宿主注入的 STITCH_MCP_URL。
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
@@ -88,7 +89,7 @@ export function loadConfig(startDir = process.cwd()) {
         metadataFile: abs(config.paths.metadata),
         snapshotsDir: abs(config.paths.snapshots),
         designFile: config.designFile ? abs(config.designFile) : null,
-        mcpUrl: process.env.STITCH_MCP_URL || config.mcp?.url || '',
+        mcpUrl: process.env.STITCH_MCP_URL || '',
     }
 }
 

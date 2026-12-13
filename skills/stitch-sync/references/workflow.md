@@ -16,6 +16,8 @@
 
 脚本从当前目录向上查找 `.stitch/config.json` 确定项目根，因此可以在任意子目录执行。
 
+Stitch MCP 及其凭证由宿主负责：技能只读取宿主注入的 `STITCH_MCP_URL`，不把端点或令牌写进项目数据。
+
 ## config.json
 
 必填 `projectId`、`devServer`、`depsRoot`；其余按需。完整模板见 `assets/config.example.json`。
@@ -27,8 +29,7 @@
 | `depsRoot` | 安装 puppeteer 的目录；monorepo 指向前端子包 |
 | `devServer` / `apiServer` | 前端开发地址与后端地址 |
 | `proxy.authPort` / `proxy.anonPort` | 已登录与未登录代理端口，由 init 分配 |
-| `mcp.url` | Stitch MCP 端点；`STITCH_MCP_URL` 可覆盖 |
-| `auth` | 可选。登录接口地址、字段名、凭据来源环境变量与语言注入键 |
+| `auth` | 可选。项目登录接口地址、字段名、凭据来源环境变量与语言注入键 |
 | `fonts.googleFontsUrl` | 上传前注入的画布预览字体外链；留空只剥离 `@font-face` |
 | `designFile` | 设计系统文件路径，用于 `publish --design` |
 | `sourceUri` | 界面在 Stitch 中的路径模板，支持字符串或 `{page, overlay}` 对象 |
@@ -121,7 +122,7 @@
 
 `publish.mjs`：
 
-1. 连接 `mcp.url`，确认暴露 `stitch__file_save`；
+1. 连接宿主提供的 `STITCH_MCP_URL`，确认暴露 Stitch 文件工具；
 2. 按 sourceUri 上传 HTML，复用已有画布节点；
 3. 新节点按快照实际高度创建：页面自上而下排列，局部界面按配置列宽排布，避免裁切；
 4. 写回 metadata：slug、sourceUri、canvasNodeId、canvas、file{bytes,etag}；

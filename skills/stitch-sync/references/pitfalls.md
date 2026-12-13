@@ -25,7 +25,7 @@
 
 ## MCP 访问
 
-- MCP 端点由项目配置 `mcp.url` 或环境变量 `STITCH_MCP_URL` 提供，脚本不假设具体网关。端点需暴露 stitch 工具集（`file_save`、`canvas_list`、`canvas_add` 等）。
+- Stitch MCP 与凭证由宿主配置，技能只读取宿主注入的 `STITCH_MCP_URL`，不写配置、不管理令牌。端点需暴露 Stitch 文件工具（`file_save`、`canvas_list`、`canvas_add`、`file_get`），工具名前缀由宿主决定，脚本按后缀解析。
 - 长耗时工具调用（如让 Stitch agent 修改设计）容易超时。超时后不要盲目重试，改查 `conversation_list` / `conversation_list_messages`，并过滤旧消息。
 - 拉取资产走 Stitch MCP 工具，不直接请求下载 URL。
 
@@ -38,4 +38,4 @@
 
 - 技能脚本不带 `node_modules`：`snapshot.ts` 与 `publish.mjs` 通过 `depsRoot`（环境变量 `SNAPSHOT_DEPS_ROOT`）解析 puppeteer。monorepo 里把 `depsRoot` 指向前端子包；项目没装 puppeteer 时先安装，或运行 `init.mjs` 重新探测。
 - 抓取脚本的 `steps` 依赖界面文案与数据状态。文案随语言或版本变化时，同步更新 surfaces，不要用模糊选择器掩盖失败。
-- 项目级数据只放在 `.stitch/`：地址、端口、认证、MCP 端点都由 `config.json` 提供，脚本里不出现项目专用默认值。新增配置项时同步更新初始化脚本与示例。
+- 项目级数据只放在 `.stitch/`：地址、端口、项目登录与依赖根由 `config.json` 提供，脚本里不出现项目专用默认值；MCP 端点与凭证由宿主提供，不进入项目配置。新增配置项时同步更新初始化脚本与示例。

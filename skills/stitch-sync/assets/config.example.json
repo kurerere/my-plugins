@@ -10,9 +10,6 @@
     "authPort": 4310,
     "anonPort": 4311
   },
-  "mcp": {
-    "url": "http://127.0.0.1:PORT/mcp"
-  },
   "auth": {
     "url": "https://example.com/api/login",
     "method": "POST",

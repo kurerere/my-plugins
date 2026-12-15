@@ -7,15 +7,14 @@
 
 ## 随包脚本关键约束
 
-完整参数见各脚本 `--help`。除 `telnet_runner.py` 的 `-c/--cmd` 兼容放在 `<IP>` 后外，两个脚本的其余全局选项（如 `--port`、`--timeout`、`--wait-ready`、`-u`）必须放在 `<IP>` 之前。
+完整参数见各脚本 `--help`。`ftp_client.py` 的全局选项（如 `--port`、`--timeout`、`-u`）必须放在 `<IP>` 之前；`telnet_runner.py` 兼容将选项放在 `<IP>` 之后（如 `<IP> -c ... --timeout 60`，但位置命令后勿再跟脚本选项，否则会并入远端命令）。
 
 ### `telnet_runner.py`
 
-- 每次调用新建会话，默认 `--shell ttinyshell` 在本地拦截非法字符与非 ttinyShell 语法。仅当目标确认运行 POSIX Shell，或已核实 ttinyShell 语法且确需直接传行尾 `&`/`^` 时传 `--raw`（更推荐上传 `shfile` 执行）。
-- 退出码 `0` 只表示识别到提示符，不代表远端命令语义成功。
-- 退出码 `1` 表示参数、本地校验、连接关闭或接收错误。
-- 退出码 `2` 表示超时，且不会停止远端进程。结果未知时先只读排查再决定是否重试。
-- 退出码 `3` 表示检测到常见 Shell 报错，需忽略非致命报错时传 `--no-fail-on-shell-error`。
+- **单会话合并执行**：连续只读检查或部署准备优先用多个 `-c` 合并到同一次调用以减少登录开销；多条 `-c` 默认输出 `==> [i/N] <cmd>` 分段头（`--no-headers` 关闭）。遇 Shell 报错默认中止并返回 `3`；需继续执行后续 `-c` 且仍返回 `3` 时传 `--continue-on-error`，仅忽略非致命报错返回 `0` 传 `--no-fail-on-shell-error`。
+- **语法与管道边界**：默认 `--shell ttinyshell` 在本地拦截控制字符与 `&&`/`||`/`;`/单引号/`2>&1` 等非 ttinyShell 语法，但放行 `@sylixos/binutils` 的 `pipe ... | ...` 管道（普通命令仍禁止直接用 `|`）。仅目标确认运行 POSIX Shell 或已核实语法且确需直接传行尾 `&`/`^` 时传 `--raw`（更推荐上传 `shfile`）。
+- **输出收敛与本地过滤**：CLI 默认剔除 ANSI 转义、折叠 `\r` 进度覆盖行，并将 stdout 限制在 `200` 行 / `16 KiB`（超限按首尾截断，完整输出自动落盘至本机临时文件或 `--output` 路径）。需完整 stdout 时传 `--full`（`--raw-output` 同时关闭清洗）；ttinyShell 无原生管道时，用 `--grep`（`-i` 忽略大小写）、`--head`、`--tail` 在本机过滤（与 `--stream` 互斥）。
+- **超时、就绪与退出码**：`0` 仅表示识别到提示符，不代表远端语义成功；`1` 为参数、本地校验、断连或接收错误；`2` 为超时（`-t/--timeout` 总超时或 `--idle-timeout` 无字节空闲快速失败，用于挂起/交互命令），均不停止远端进程，结果未知时先只读排查；`3` 为检测到常见 Shell 报错。重启后等待恢复用 `--wait-ready`。
 
 ### `ftp_client.py`
 
@@ -27,6 +26,9 @@
 ```bash
 python3 <SKILL_DIR>/scripts/ftp_client.py <IP> upload --mkdir --replace --verify build/app /apps/app
 python3 <SKILL_DIR>/scripts/telnet_runner.py <IP> -c "chmod 755 /apps/app" -c "/apps/app --version"
+python3 <SKILL_DIR>/scripts/telnet_runner.py <IP> -c "cat /proc/version" -c "ls /apps" --continue-on-error
+python3 <SKILL_DIR>/scripts/telnet_runner.py <IP> -c "cat /apps/app.log" --grep "err|warn" -i --tail 50
+python3 <SKILL_DIR>/scripts/telnet_runner.py <IP> --idle-timeout 5 -c "pipe cat /proc/meminfo | head -n 20"
 python3 <SKILL_DIR>/scripts/telnet_runner.py <IP> -c "sync" -c "reboot"
 python3 <SKILL_DIR>/scripts/telnet_runner.py --wait-ready 60 <IP> "cat /proc/version"
 ```
@@ -34,12 +36,13 @@ python3 <SKILL_DIR>/scripts/telnet_runner.py --wait-ready 60 <IP> "cat /proc/ver
 - 多行脚本与数据文件在本机生成后用 FTP 上传，再单行传绝对路径执行。勿用 here-doc 或 `node -e` 写多行内容。
 - 断线后仍需保留完整输出时，按目标后台机制运行并在末尾加 `8>/绝对路径/out.txt`（上传 `shfile` 或核实语法后传 `--raw`），事后 FTP 下载。
 - 加载器报缺库时先查路径、依赖、符号与版本，勿盲目重传。`chmod`、`kill`、`gzip`、`env`、`ll` 的实际行为以目标 `help <cmd>` 为准。
+- 目标缺少常用命令行工具时可直接考虑通过 Armory 安装 `@sylixos/binutils`（缺少其他依赖库或工具时用 `armory search` 检索），步骤与非交互参数见 [armory.md](armory.md)。
 
 ## ttinyShell 语法速查
 
 | 语法点 | ttinyShell 规则与边界 |
 | --- | --- |
-| 引号与禁用写法 | 含空格参数用双引号 `"..."`。勿默认使用单引号 `'`、`&&`、`||`、`;`、`|`、`$(...)`、反引号、通配符或 `sh -c` |
+| 引号与禁用写法 | 含空格参数用双引号 `"..."`。勿默认使用单引号 `'`、`&&`、`||`、`;`、`$(...)`、反引号、通配符或 `sh -c`；普通命令勿直接用 `|`（安装 `@sylixos/binutils` 后可用 `pipe ... | ...`） |
 | 变量与环境 | 支持 `${VAR}` 展开与 `NAME=val`（区分系统与进程环境）。不支持 `$?`、`$!`、位置参数与算术展开 |
 | 重定向 | 支持 `>file`、`1>file`、`2>file`、`8>file`（合并 stdout 与 stderr，3.6.5 和 3.9.0 实测可用，`2>&1` 报 `can not process redirect`）、`>>`、`0<file`。须置于行尾且符号与文件名间无空格，多重重定向可能仅生效最后一项 |
 | 后台与新线程 | 行尾 `&` 异步执行，`^` 新线程同步执行（与 POSIX 作业控制不同，用前在目标核对） |

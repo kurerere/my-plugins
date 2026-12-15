@@ -1,6 +1,6 @@
 # SylixOS 移植与平台差异
 
-按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。相关参考见 [board.md](board.md)、[gdb.md](gdb.md) 和 [armory.md](armory.md)。
+按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。移植或补齐第三方工具与依赖前，先核对 [armory.md](armory.md) 是否已有可用制品；其余参考见 [board.md](board.md) 和 [gdb.md](gdb.md)。
 
 ## 平台 API 差异核对点
 

@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务，覆盖板卡操作（Telnet、FTP、ttinyShell）、AcoHub 与离线手册检索、程序移植、远程 GDB、FAT32 启动盘排查与制品管理。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务，覆盖板卡操作（Telnet、FTP、ttinyShell）、AcoHub 与离线手册检索、程序移植、远程 GDB、FAT32 启动盘排查与软件包检索安装/制品管理。
 ---
 
 # SylixOS
@@ -14,7 +14,7 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 | C/C++ 平台差异与通用移植坑 | [porting.md](references/porting.md) |
 | 远程 GDB 调试 | [gdb.md](references/gdb.md) |
 | SD 启动盘与 FAT32 启动失败排查 | [boot-media.md](references/boot-media.md) |
-| Armory 制品管理 / RealEvo-Stream | [armory.md](references/armory.md)、[realevo-stream.md](references/realevo-stream.md) |
+| Armory 软件包检索、远端安装与制品管理 / RealEvo-Stream | [armory.md](references/armory.md)、[realevo-stream.md](references/realevo-stream.md) |
 
 ## 核心边界
 

@@ -1,7 +1,9 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
+import re
 import socket
 import tempfile
 import tracemalloc
@@ -176,7 +178,18 @@ class TelnetTests(unittest.TestCase):
                         contextlib.redirect_stdout(stdout):
                     code = telnet.main(argv)
                 self.assertEqual(code, 0)
-                self.assertEqual(stdout.getvalue(), "out1\nout2\n")
+                self.assertEqual(stdout.getvalue(), "==> [1/2] cmd1\nout1\n==> [2/2] cmd2\nout2\n")
+
+        sock = self.connection([
+            b"cmd1\r\nout1\r\n" + PROMPT.encode(),
+            b"cmd2\r\nout2\r\n" + PROMPT.encode(),
+        ])
+        stdout = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                contextlib.redirect_stdout(stdout):
+            code = telnet.main(["--no-headers", "127.0.0.1", "-c", "cmd1", "-c", "cmd2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.getvalue(), "out1\nout2\n")
 
         args_ping = telnet.parse_cli_args(["127.0.0.1", "ping", "-c", "3", "10.0.0.1"])
         self.assertIsNone(args_ping.cmd)
@@ -234,8 +247,19 @@ class TelnetTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = telnet.main(["--no-fail-on-shell-error", "-c", "badcmd", "-c", "nextcmd", "127.0.0.1"])
         self.assertEqual(code, 0)
-        self.assertEqual(stdout.getvalue(), "[sh]command not found.\ndone\n")
+        self.assertEqual(stdout.getvalue(), "==> [1/2] badcmd\n[sh]command not found.\n==> [2/2] nextcmd\ndone\n")
         self.assertEqual(stderr.getvalue(), "")
+
+        sock_nh = self.connection([
+            b"badcmd\r\n[sh]command not found.\r\n" + PROMPT.encode(),
+            b"nextcmd\r\ndone\r\n" + PROMPT.encode(),
+        ])
+        stdout_nh = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_nh), \
+                contextlib.redirect_stdout(stdout_nh), contextlib.redirect_stderr(io.StringIO()):
+            code_nh = telnet.main(["--no-fail-on-shell-error", "--no-headers", "-c", "badcmd", "-c", "nextcmd", "127.0.0.1"])
+        self.assertEqual(code_nh, 0)
+        self.assertEqual(stdout_nh.getvalue(), "[sh]command not found.\ndone\n")
 
     def test_wait_ready_retries_transient_connect_and_login_failures_then_succeeds(self):
         broken_sock = Mock()
@@ -257,9 +281,29 @@ class TelnetTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(connect.call_count, 3)
         broken_sock.close.assert_called_once()
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 1.0])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.2, 0.5])
         self.assertEqual(stdout.getvalue(), "up 1s\n")
         self.assertEqual(stderr.getvalue(), "")
+
+        # 3rd+ retry caps at 1.0
+        good_sock2 = self.connection([b"uptime\r\nup 2s\r\n" + PROMPT.encode()])
+        with patch.object(
+            telnet.socket,
+            "create_connection",
+            side_effect=[
+                ConnectionRefusedError("1"),
+                ConnectionRefusedError("2"),
+                ConnectionRefusedError("3"),
+                ConnectionRefusedError("4"),
+                good_sock2,
+            ],
+        ), \
+                patch.object(telnet.time, "monotonic", return_value=0.0), \
+                patch.object(telnet.time, "sleep") as sleep2, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code2 = telnet.run_telnet("127.0.0.1", ["uptime"], dict(TIMEOUTS, command=1), wait_ready=10.0)
+        self.assertEqual(code2, 0)
+        self.assertEqual([c.args[0] for c in sleep2.call_args_list], [0.2, 0.5, 1.0, 1.0])
 
     def test_wait_ready_timeout_returns_2(self):
         clock = iter([0.0, 0.4, 1.1])
@@ -271,7 +315,7 @@ class TelnetTests(unittest.TestCase):
             code = telnet.run_telnet("127.0.0.1", ["uptime"], TIMEOUTS, wait_ready=1.0)
         self.assertEqual(code, 2)
         self.assertIn("Telnet timeout (wait-ready):", stderr.getvalue())
-        sleep.assert_called_once_with(0.6)
+        sleep.assert_called_once_with(0.2)
 
     def test_wait_ready_never_retries_after_sending_command(self):
         sock = self.connection([b"reboot\r\n", b""])
@@ -468,6 +512,479 @@ class TelnetTests(unittest.TestCase):
         self.assertEqual(result.status, "matched")
         self.assertEqual(received, 8 * 1024 * 1024)
         self.assertLess(peak, 1024 * 1024)
+
+    def _cleanup_spill(self, stdout_text):
+        match = re.search(r"full output saved to (.+?)\] \.\.\.", stdout_text)
+        self.assertIsNotNone(match, f"expected spill path in output: {stdout_text!r}")
+        spill_path = Path(match.group(1))
+        self.addCleanup(lambda p=spill_path: p.unlink(missing_ok=True))
+        return spill_path
+
+    def test_telnet_byte_filter_iac_handling_and_1byte_chunks(self):
+        IAC = 0xFF
+        DONT = 0xFE
+        DO = 0xFD
+        WONT = 0xFC
+        WILL = 0xFB
+        SB = 0xFA
+        SE = 0xF0
+        NOP = 0xF1
+
+        sock = Mock()
+        flt = telnet.TelnetByteFilter(sock)
+
+        # Fast path without IAC sends nothing
+        self.assertEqual(flt.feed(b"plain ascii"), b"plain ascii")
+        sock.sendall.assert_not_called()
+
+        # WILL -> DONT, DO -> WONT, WONT/DONT -> no reply, IAC IAC -> 0xFF, SB..SE stripped, NOP stripped
+        payload = bytes([
+            IAC, WILL, 0x01,
+            IAC, DO, 0x18,
+            IAC, WONT, 0x03,
+            IAC, DONT, 0x1F,
+            IAC, NOP,
+            IAC, SB, 0x18, 0x00, IAC, IAC, 0x01, IAC, SE,
+        ]) + b"hi" + bytes([IAC, IAC]) + b"!"
+        self.assertEqual(flt.feed(payload), b"hi\xff!")
+        sock.sendall.assert_called_once_with(bytes([IAC, DONT, 0x01, IAC, WONT, 0x18]))
+
+        # 1-byte chunk splits across every IAC state and UTF-8 bytes
+        sock2 = Mock()
+        flt2 = telnet.TelnetByteFilter(sock2)
+        stream = (
+            bytes([IAC, WILL, 0x05])
+            + "中".encode("utf-8")
+            + bytes([IAC, SB, 0x20, IAC, 0x01, IAC, SE])
+            + bytes([IAC, DO, 0x1F])
+            + b"A"
+            + bytes([IAC, IAC])
+        )
+        out = b"".join(flt2.feed(bytes([b])) for b in stream)
+        self.assertEqual(out, "中".encode("utf-8") + b"A\xff")
+        sent = b"".join(c.args[0] for c in sock2.sendall.call_args_list)
+        self.assertEqual(sent, bytes([IAC, DONT, 0x05, IAC, WONT, 0x1F]))
+
+        # End-to-end negotiation during login and command output
+        neg_chunks = [
+            bytes([IAC, WILL, 0x01, IAC, DO, 0x18]) + b"login: ",
+            b"password: ",
+            PROMPT.encode(),
+            b"help\r\n" + bytes([IAC, SB, 0x18, 0x01, IAC, SE]) + b"ok\r\n" + PROMPT.encode(),
+        ]
+        sock3 = Mock()
+        sock3.__enter__ = Mock(return_value=sock3)
+        sock3.__exit__ = Mock(return_value=False)
+        sock3.recv.side_effect = neg_chunks
+        stdout = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock3), \
+                contextlib.redirect_stdout(stdout):
+            code = telnet.run_telnet("127.0.0.1", ["help"], dict(TIMEOUTS, command=1))
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.getvalue(), "ok\n")
+        self.assertEqual(
+            [c.args[0] for c in sock3.sendall.call_args_list],
+            [bytes([IAC, DONT, 0x01, IAC, WONT, 0x18]), b"root\n", b"root\n", b"help\n"],
+        )
+
+    def test_tcp_nodelay_enabled_and_oserror_ignored(self):
+        code, _, _, sock = self.run_command([b"help\r\nok\r\n" + PROMPT.encode()])
+        self.assertEqual(code, 0)
+        sock.setsockopt.assert_any_call(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        sock2 = self.connection([b"help\r\nok\r\n" + PROMPT.encode()])
+        sock2.setsockopt.side_effect = OSError("unsupported")
+        with patch.object(telnet.socket, "create_connection", return_value=sock2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code2 = telnet.run_telnet("127.0.0.1", ["help"], dict(TIMEOUTS, command=1))
+        self.assertEqual(code2, 0)
+
+    def test_wait_ready_backoff_clamped_by_remaining(self):
+        clock = iter([0.0, 0.9, 1.1])
+        with patch.object(telnet.socket, "create_connection", side_effect=ConnectionRefusedError("refused")), \
+                patch.object(telnet.time, "monotonic", side_effect=lambda: next(clock, 1.1)), \
+                patch.object(telnet.time, "sleep") as sleep, \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = telnet.run_telnet("127.0.0.1", ["uptime"], TIMEOUTS, wait_ready=1.0)
+        self.assertEqual(code, 2)
+        self.assertEqual(len(sleep.call_args_list), 1)
+        self.assertAlmostEqual(sleep.call_args_list[0].args[0], 0.1)
+
+        clock2 = iter([0.0, 0.1, 0.3, 0.55])
+        with patch.object(telnet.socket, "create_connection", side_effect=ConnectionRefusedError("refused")), \
+                patch.object(telnet.time, "monotonic", side_effect=lambda: next(clock2, 0.55)), \
+                patch.object(telnet.time, "sleep") as sleep2, \
+                contextlib.redirect_stderr(io.StringIO()):
+            code2 = telnet.run_telnet("127.0.0.1", ["uptime"], TIMEOUTS, wait_ready=0.5)
+        self.assertEqual(code2, 2)
+        sleeps = [c.args[0] for c in sleep2.call_args_list]
+        self.assertEqual(len(sleeps), 2)
+        self.assertAlmostEqual(sleeps[0], 0.2)
+        self.assertAlmostEqual(sleeps[1], 0.2)
+
+    def test_idle_timeout_triggers_exit_2_with_partial_output_and_resets_on_bytes(self):
+        # Idle timeout triggers before overall command timeout
+        sock = self.connection([])
+        login = iter([b"login: ", b"password: ", PROMPT.encode(), b"help\r\npartial"])
+
+        def receive(size):
+            try:
+                return next(login)
+            except StopIteration:
+                raise socket.timeout()
+
+        sock.recv.side_effect = receive
+        # Sequence of monotonic() calls inside _run_commands -> recv_until:
+        # start=0.0, loop1=0.0, last_activity=0.1, loop2=0.1, socket.timeout check=0.6
+        clock = iter([0.0, 0.0, 0.1, 0.1, 0.6])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                patch.object(telnet.time, "monotonic", side_effect=lambda: next(clock, 0.6)), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = telnet.run_telnet(
+                "127.0.0.1",
+                ["help"],
+                dict(TIMEOUTS, command=10.0),
+                idle_timeout=0.5,
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "partial")
+        self.assertIn("idle for 0.5s", stderr.getvalue())
+        self.assertIn("remote command result is unknown", stderr.getvalue())
+
+        # Bytes keep arriving every 0.3s (> 0.5s total) without triggering idle_timeout
+        sock_active = self.connection([
+            b"help\r\npart1\r\n",
+            b"part2\r\n",
+            b"part3\r\n",
+            PROMPT.encode(),
+        ])
+        # Login calls wait_for x3 (each calls monotonic at start, loop, activity), then command recv_until:
+        # Keep monotonic stepping by 0.3s per chunk during command phase
+        t = 0.0
+
+        def advancing_clock():
+            nonlocal t
+            t += 0.15
+            return t
+
+        stdout2, stderr2 = io.StringIO(), io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_active), \
+                patch.object(telnet.time, "monotonic", side_effect=advancing_clock), \
+                contextlib.redirect_stdout(stdout2), contextlib.redirect_stderr(stderr2):
+            code2 = telnet.main(["--idle-timeout", "0.5", "--timeout", "10", "127.0.0.1", "help"])
+        self.assertEqual(code2, 0)
+        self.assertEqual(stdout2.getvalue(), "part1\npart2\npart3\n")
+        self.assertEqual(stderr2.getvalue(), "")
+
+        # Invalid idle_timeout rejected before I/O
+        for bad in (0, -1.0, float("nan"), float("inf"), True):
+            with self.subTest(idle_timeout=bad):
+                self.assert_rejected_before_io("help", idle_timeout=bad)
+
+    def test_ttinyshell_allows_pipe_command_and_rejects_other_pipes_and_chained_pipe(self):
+        for cmd in ("pipe cat /tmp/a | grep err | wc -l", "/bin/pipe dmesg | tail -n 5"):
+            with self.subTest(allowed=cmd):
+                code, output, error, sock = self.run_command([cmd.encode() + b"\r\n42\r\n" + PROMPT.encode()], command=cmd)
+                self.assertEqual((code, output, error), (0, "42\n", ""))
+                sock.sendall.assert_called_with(cmd.encode() + b"\n")
+
+        for bad, hint in (
+            ("help | filter", "--raw"),
+            ("pipe a | b && c", "-c"),
+            ("pipe a | b ; c", "-c"),
+            ("pipe a | 'b'", 'double quotes "..."'),
+        ):
+            with self.subTest(rejected=bad):
+                self.assert_rejected_before_io(bad, expected_hint=hint)
+
+    def test_cli_ansi_stripping_and_cr_folding_and_opt_out_flags(self):
+        raw_payload = b"cmd\r\n\x1b[31merr\x1b[0m\r\n\x1b]0;win\x07ok\r\n10%\r50%\r100%\r\n" + PROMPT.encode()
+
+        cases = [
+            ([], "err\nok\n100%\n"),
+            (["--keep-ansi"], "\x1b[31merr\x1b[0m\n\x1b]0;win\x07ok\n100%\n"),
+            (["--no-collapse-cr"], "err\nok\n10%\r50%\r100%\n"),
+            (["--raw-output"], "\x1b[31merr\x1b[0m\n\x1b]0;win\x07ok\n10%\r50%\r100%\n"),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                sock = self.connection([raw_payload])
+                stdout = io.StringIO()
+                with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                        contextlib.redirect_stdout(stdout):
+                    code = telnet.main([*flags, "127.0.0.1", "cmd"])
+                self.assertEqual(code, 0)
+                self.assertEqual(stdout.getvalue(), expected)
+
+        # --output keeps raw log content while stdout strips ANSI and folds CR by default
+        with tempfile.TemporaryDirectory() as directory:
+            out_file = Path(directory) / "raw.log"
+            sock = self.connection([raw_payload])
+            stdout = io.StringIO()
+            with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                    contextlib.redirect_stdout(stdout):
+                code = telnet.main(["--output", str(out_file), "127.0.0.1", "cmd"])
+            self.assertEqual(code, 0)
+            self.assertEqual(stdout.getvalue(), "err\nok\n100%\n")
+            self.assertEqual(
+                out_file.read_bytes().decode("utf-8"),
+                "\x1b[31merr\x1b[0m\n\x1b]0;win\x07ok\n10%\r50%\r100%\n",
+            )
+
+    def test_cli_grep_ignore_case_zero_match_and_head_tail(self):
+        # Invalid --grep rejected before I/O
+        stderr_bad = io.StringIO()
+        with patch.object(telnet.socket, "create_connection") as connect, contextlib.redirect_stderr(stderr_bad):
+            code_bad = telnet.main(["--grep", "[", "127.0.0.1", "help"])
+        self.assertEqual(code_bad, 1)
+        self.assertIn("nothing sent", stderr_bad.getvalue())
+        connect.assert_not_called()
+
+        payload = b"cmd\r\ninfo one\r\n\x1b[31mERR two\x1b[0m\r\nerr three\r\ninfo four\r\n" + PROMPT.encode()
+
+        # Case-sensitive --grep
+        sock = self.connection([payload])
+        stdout = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                contextlib.redirect_stdout(stdout):
+            code = telnet.main(["--grep", "err", "127.0.0.1", "cmd"])
+        self.assertEqual((code, stdout.getvalue()), (0, "err three\n"))
+
+        # Case-insensitive --grep -i
+        sock_i = self.connection([payload])
+        stdout_i = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_i), \
+                contextlib.redirect_stdout(stdout_i):
+            code_i = telnet.main(["--grep", "err", "-i", "127.0.0.1", "cmd"])
+        self.assertEqual((code_i, stdout_i.getvalue()), (0, "ERR two\nerr three\n"))
+
+        # 0-match emits stderr diagnostic
+        sock_0 = self.connection([b"cmd\r\na\r\nb\r\nc\r\n" + PROMPT.encode()])
+        stdout_0, stderr_0 = io.StringIO(), io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_0), \
+                contextlib.redirect_stdout(stdout_0), contextlib.redirect_stderr(stderr_0):
+            code_0 = telnet.main(["--grep", "zzz", "127.0.0.1", "cmd"])
+        self.assertEqual((code_0, stdout_0.getvalue()), (0, ""))
+        self.assertIn("--grep matched 0 of 3 lines", stderr_0.getvalue())
+
+        # Multi-command --grep retains only matching command header
+        sock_m = self.connection([
+            b"c1\r\nalpha\r\n" + PROMPT.encode(),
+            b"c2\r\nbeta target\r\n" + PROMPT.encode(),
+        ])
+        stdout_m = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_m), \
+                contextlib.redirect_stdout(stdout_m):
+            code_m = telnet.main(["--grep", "target", "127.0.0.1", "-c", "c1", "-c", "c2"])
+        self.assertEqual((code_m, stdout_m.getvalue()), (0, "==> [2/2] c2\nbeta target\n"))
+
+        # --head / --tail / combined --head --tail
+        five_lines = b"cmd\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5\r\n" + PROMPT.encode()
+        for flags, expected in (
+            (["--head", "2"], "L1\nL2\n"),
+            (["--tail", "2"], "L4\nL5\n"),
+            (["--head", "1", "--tail", "1"], "L1\n... [3 lines omitted] ...\nL5\n"),
+            (["--head", "3", "--tail", "3"], "L1\nL2\nL3\nL4\nL5\n"),
+            (["--head", "0"], ""),
+            (["--tail", "0"], ""),
+        ):
+            with self.subTest(flags=flags):
+                sock_ht = self.connection([five_lines])
+                out_ht = io.StringIO()
+                with patch.object(telnet.socket, "create_connection", return_value=sock_ht), \
+                        contextlib.redirect_stdout(out_ht):
+                    c_ht = telnet.main([*flags, "127.0.0.1", "cmd"])
+                self.assertEqual((c_ht, out_ht.getvalue()), (0, expected))
+
+    def test_cli_output_bounding_spill_file_utf8_boundary_output_reuse_and_full(self):
+        # Default 200-line bound triggers auto-spill temp file
+        lines_250 = "".join(f"line-{i:03d}\n" for i in range(250))
+        sock = self.connection([b"cmd\r\n" + lines_250.replace("\n", "\r\n").encode() + PROMPT.encode()])
+        stdout = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                contextlib.redirect_stdout(stdout):
+            code = telnet.main(["127.0.0.1", "cmd"])
+        self.assertEqual(code, 0)
+        out = stdout.getvalue()
+        spill = self._cleanup_spill(out)
+        self.assertIn("showing head/tail of 250 lines", out)
+        self.assertIn("line-000\n", out)
+        self.assertIn("line-249\n", out)
+        self.assertNotIn("line-125\n", out)
+        self.assertEqual(spill.read_text(encoding="utf-8"), lines_250)
+
+        # Default 16384-byte bound triggers even with <= 200 lines
+        lines_20_big = "".join(f"{i:02d}-" + ("a" * 997) + "\n" for i in range(20))
+        sock_b = self.connection([b"cmd\r\n" + lines_20_big.replace("\n", "\r\n").encode() + PROMPT.encode()])
+        stdout_b = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_b), \
+                contextlib.redirect_stdout(stdout_b):
+            code_b = telnet.main(["127.0.0.1", "cmd"])
+        self.assertEqual(code_b, 0)
+        out_b = stdout_b.getvalue()
+        spill_b = self._cleanup_spill(out_b)
+        self.assertIn("showing head/tail of 20 lines", out_b)
+        self.assertEqual(spill_b.read_text(encoding="utf-8"), lines_20_big)
+
+        # Single huge multi-byte UTF-8 line truncated cleanly on UTF-8 byte boundary
+        huge_utf8 = "中" * 4000  # 12000 UTF-8 bytes, 1 line
+        sock_u = self.connection([b"cmd\r\n" + huge_utf8.encode("utf-8") + PROMPT.encode()])
+        stdout_u = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_u), \
+                contextlib.redirect_stdout(stdout_u):
+            code_u = telnet.main(["--max-bytes", "2048", "127.0.0.1", "cmd"])
+        self.assertEqual(code_u, 0)
+        out_u = stdout_u.getvalue()
+        spill_u = self._cleanup_spill(out_u)
+        self.assertIn("showing head/tail of 1 lines (12000 bytes)", out_u)
+        out_u.encode("utf-8")  # valid UTF-8
+        self.assertEqual(spill_u.read_text(encoding="utf-8"), huge_utf8)
+
+        # --output reuses specified file without creating a second spill file
+        with tempfile.TemporaryDirectory() as directory:
+            out_path = Path(directory) / "saved.log"
+            sock_o = self.connection([b"cmd\r\n" + lines_250.replace("\n", "\r\n").encode() + PROMPT.encode()])
+            stdout_o = io.StringIO()
+            with patch.object(telnet.socket, "create_connection", return_value=sock_o), \
+                    patch.object(telnet.tempfile, "NamedTemporaryFile") as ntf, \
+                    contextlib.redirect_stdout(stdout_o):
+                code_o = telnet.main(["--max-lines", "10", "--output", str(out_path), "127.0.0.1", "cmd"])
+            self.assertEqual(code_o, 0)
+            ntf.assert_not_called()
+            self.assertIn(f"full output saved to {out_path}]", stdout_o.getvalue())
+            self.assertEqual(out_path.read_text(encoding="utf-8"), lines_250)
+
+        # --full bypasses bounding without creating spill files
+        sock_f = self.connection([b"cmd\r\n" + lines_250.replace("\n", "\r\n").encode() + PROMPT.encode()])
+        stdout_f = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_f), \
+                patch.object(telnet.tempfile, "NamedTemporaryFile") as ntf_f, \
+                contextlib.redirect_stdout(stdout_f):
+            code_f = telnet.main(["--full", "127.0.0.1", "cmd"])
+        self.assertEqual(code_f, 0)
+        ntf_f.assert_not_called()
+        self.assertEqual(stdout_f.getvalue(), lines_250)
+
+    def test_stream_incompatible_flags_rejected_before_io_and_stream_alone_unbounded(self):
+        for bad_flags in (
+            ["--grep", "err"],
+            ["--head", "5"],
+            ["--tail", "5"],
+            ["--max-lines", "50"],
+            ["--max-bytes", "500"],
+        ):
+            with self.subTest(bad_flags=bad_flags):
+                stderr = io.StringIO()
+                with patch.object(telnet.socket, "create_connection") as connect, \
+                        contextlib.redirect_stderr(stderr):
+                    code = telnet.main(["--stream", *bad_flags, "127.0.0.1", "cmd"])
+                self.assertEqual(code, 1)
+                self.assertIn("nothing sent", stderr.getvalue())
+                connect.assert_not_called()
+
+        lines_250 = "".join(f"line-{i:03d}\n" for i in range(250))
+        sock = self.connection([b"cmd\r\n" + lines_250.replace("\n", "\r\n").encode() + PROMPT.encode()])
+        stdout = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock), \
+                patch.object(telnet.tempfile, "NamedTemporaryFile") as ntf, \
+                contextlib.redirect_stdout(stdout):
+            code = telnet.main(["--stream", "127.0.0.1", "cmd"])
+        self.assertEqual(code, 0)
+        ntf.assert_not_called()
+        self.assertEqual(stdout.getvalue(), lines_250)
+
+    def test_headers_and_continue_on_error(self):
+        # Single command with --headers
+        sock1 = self.connection([b"help\r\nok\r\n" + PROMPT.encode()])
+        stdout1 = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock1), \
+                contextlib.redirect_stdout(stdout1):
+            code1 = telnet.main(["--headers", "127.0.0.1", "help"])
+        self.assertEqual((code1, stdout1.getvalue()), (0, "==> [1/1] help\nok\n"))
+
+        # Multi-command header adds leading newline if previous output lacked trailing newline
+        sock_nl = self.connection([
+            b"cmd1\r\nno_nl" + PROMPT.encode(),
+            b"cmd2\r\nok\r\n" + PROMPT.encode(),
+        ])
+        stdout_nl = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_nl), \
+                contextlib.redirect_stdout(stdout_nl):
+            code_nl = telnet.main(["127.0.0.1", "-c", "cmd1", "-c", "cmd2"])
+        self.assertEqual((code_nl, stdout_nl.getvalue()), (0, "==> [1/2] cmd1\nno_nl\n==> [2/2] cmd2\nok\n"))
+
+        # --continue-on-error executes remaining commands and still returns 3
+        sock_ce = self.connection([
+            b"badcmd\r\n[sh]command not found.\r\n" + PROMPT.encode(),
+            b"cmd2\r\nok2\r\n" + PROMPT.encode(),
+            b"cmd3\r\nok3\r\n" + PROMPT.encode(),
+        ])
+        stdout_ce, stderr_ce = io.StringIO(), io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_ce), \
+                contextlib.redirect_stdout(stdout_ce), contextlib.redirect_stderr(stderr_ce):
+            code_ce = telnet.main(["--continue-on-error", "127.0.0.1", "-c", "badcmd", "-c", "cmd2", "-c", "cmd3"])
+        self.assertEqual(code_ce, 3)
+        self.assertEqual(
+            stdout_ce.getvalue(),
+            "==> [1/3] badcmd\n[sh]command not found.\n==> [2/3] cmd2\nok2\n==> [3/3] cmd3\nok3\n",
+        )
+        self.assertIn("shell error on 'badcmd'", stderr_ce.getvalue())
+        self.assertEqual(
+            [c.args[0] for c in sock_ce.sendall.call_args_list],
+            [b"root\n", b"root\n", b"badcmd\n", b"cmd2\n", b"cmd3\n"],
+        )
+
+    def test_tail_option_merging_after_ip_and_cmd(self):
+        args = telnet.parse_cli_args([
+            "192.168.5.102",
+            "-c",
+            "cmd",
+            "--timeout",
+            "60",
+            "--port",
+            "2323",
+            "--user",
+            "admin",
+            "--max-lines",
+            "50",
+            "--idle-timeout",
+            "5",
+        ])
+        self.assertEqual(args.ip, "192.168.5.102")
+        self.assertEqual(args.cmd, ["cmd"])
+        self.assertEqual(args.command_timeout, 60.0)
+        self.assertEqual(args.port, 2323)
+        self.assertEqual(args.user, "admin")
+        self.assertEqual(args.max_lines, 50)
+        self.assertEqual(args.idle_timeout, 5.0)
+        self.assertEqual(args.command, [])
+
+        args_split = telnet.parse_cli_args([
+            "-c",
+            "cmd1",
+            "192.168.5.102",
+            "-c",
+            "cmd2",
+            "--grep",
+            "err",
+            "-i",
+            "--full",
+            "--continue-on-error",
+            "--no-headers",
+        ])
+        self.assertEqual(args_split.cmd, ["cmd1", "cmd2"])
+        self.assertEqual(args_split.grep, "err")
+        self.assertTrue(args_split.ignore_case)
+        self.assertTrue(args_split.full)
+        self.assertTrue(args_split.continue_on_error)
+        self.assertIs(args_split.headers, False)
+
+        # Conflicting --shell before and after IP still fails
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                telnet.parse_cli_args(["--shell", "raw", "127.0.0.1", "-c", "cmd", "--shell", "ttinyshell"])
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

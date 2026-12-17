@@ -1,6 +1,20 @@
 # SylixOS 移植与平台差异
 
-按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。移植或补齐第三方工具与依赖前，先核对 [armory.md](armory.md) 是否已有可用制品；其余参考见 [board.md](board.md) 和 [gdb.md](gdb.md)。
+按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。制品检索与发布见 [armory.md](armory.md)，工程创建与构建见 [realevo-stream.md](realevo-stream.md)，目标操作与调试见 [board.md](board.md) 和 [gdb.md](gdb.md)。
+
+## 移植工作流与构建选型
+
+1. 先查现成制品：移植主程序或补齐第三方依赖前，先用 `armory search` 查运行时包与 `*-devel` 开发包，已有可用包时不重复移植。
+2. 优先用 RealEvo-Stream 托管构建：上游使用 CMake、Autotools 或 Meson 时，先用 `rl-project create --source=...` 生成工程与交叉配置，避免手工维护交叉宏和工具链参数。脱离工作区独立交叉编译时，再显式引用 RealEvo 目录下的 `sylixos.toolchain.cmake` 或 `sylixos.toolchain.autotools.sh` 与 `config.site-sylixos`。
+3. 隔离上游与移植改动：项目无既有分支约定时，建议将上游仓库设为只读 `upstream`（禁用推送），在独立移植分支（如 `feat/sylixos`）承载最小化改动，便于对照基线升级。
+4. 闭环验证：交叉编译通过后，依次执行 `rl-build symbolcheck`、交叉 `readelf -d` 检查动态依赖，再部署到目标板实测。第三方命令行工具在无特殊路径要求时优先放到 `/usr/local/bin`，避免污染 `/bin`。
+
+## 头文件声明与内核实现差异
+
+不要仅凭 SDK 头文件存在声明就假定接口可用。SylixOS 头文件声明了大量 POSIX 接口，其中部分在内核中是返回 `ENOSYS` 的空桩。评估可行性与编写适配层前，核对当前 `libsylixos` 源码、RealEvo 的 `config/automake/config.site-sylixos` 并在目标板实测。
+
+- 进程创建：`fork()` 头文件有声明但内核实现返回 `ENOSYS`，不存在复制当前地址空间的路径，进程创建须改用 `posix_spawn` 或 `exec`。
+- 其他常见缺失或桩接口：`vfork`、`epoll_create*`、`openat` 等 `*at` 文件接口、`sendfile`、`link` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。
 
 ## 平台 API 差异核对点
 

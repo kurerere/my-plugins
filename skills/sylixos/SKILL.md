@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务，覆盖板卡操作（Telnet、FTP、ttinyShell）、AcoHub 与离线手册检索、程序移植、远程 GDB、FAT32 启动盘排查与软件包检索安装/制品管理。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务，覆盖板卡操作（Telnet、FTP、ttinyShell）、AcoHub 与离线手册检索、C/C++ 项目创建与移植、RealEvo-Stream CLI（rl-project/rl-build/rl-package）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索安装、打包发布。
 ---
 
 # SylixOS
@@ -11,10 +11,11 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 | --- | --- |
 | 板卡操作、文件传输、目标 Shell 与脚本 | [board.md](references/board.md) |
 | 文档与手册检索（AcoHub / 本地离线） | [docs.md](references/docs.md) |
-| C/C++ 平台差异与通用移植坑 | [porting.md](references/porting.md) |
+| C/C++ 移植工作流、平台 API 与内核差异 | [porting.md](references/porting.md) |
+| RealEvo-Stream 工程创建、构建检查与依赖管理（`rl-*`） | [realevo-stream.md](references/realevo-stream.md) |
+| Armory 软件包检索、远端安装与打包发布 | [armory.md](references/armory.md) |
 | 远程 GDB 调试 | [gdb.md](references/gdb.md) |
 | SD 启动盘与 FAT32 启动失败排查 | [boot-media.md](references/boot-media.md) |
-| Armory 软件包检索、远端安装与制品管理 / RealEvo-Stream | [armory.md](references/armory.md)、[realevo-stream.md](references/realevo-stream.md) |
 
 ## 核心边界
 

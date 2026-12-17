@@ -12,6 +12,7 @@
       "skills": [
         "./skills/commit",
         "./skills/tech-docs",
+        "./skills/doc-review",
         "./skills/refine-requirements"
       ]
     },

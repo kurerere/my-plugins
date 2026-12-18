@@ -26,11 +26,11 @@ rl-project create --name=<name> --source=<dir|archive|git> [--branch=<branch>] [
 
 常用子命令为 `config`、`build`、`install`、`clean`、`all`、`uninstall`、`symbolcheck`。关键边界如下：
 
-- 必须显式指定 `--platforms=<PLATFORM>`（如 `ARM64_GENERIC`）。省略时会展开工作区全部支持平台。
-- 若报 `<arch>-sylixos-elf-gcc not found in PATH`，先将 RealEvo 安装目录下对应 `compiler/<toolchain>/bin` 加入 `PATH`。
+- 子命令 `build`、`install` 与 `uninstall` 须显式传入 `--platforms=<PLATFORM>`，例如 `ARM64_GENERIC` 或 `X86_64`。省略时展开工作区全部支持平台。子命令 `rl-build config` 忽略命令行 `--platforms=`，只按 `.rlproject/.rlconfig` 的 `platform` 字段（冒号分隔，例如 `ARM64_GENERIC:X86_64`）过滤平台列表。`platform` 留空会展开工作区全部平台，并在缺少任一工具链时失败。
+- 若报 `<arch>-sylixos-elf-gcc not found in PATH`，先将 RealEvo 安装目录下对应 `compiler/<toolchain>/bin` 加入 `PATH`。多架构 `Makefile` 仅为 SylixOS 目标把对应工具链目录追加到 `PATH` 末尾，保留用户显式 `PATH` 优先级且不改动宿主原生构建目标。
 - `--parallel` 须传 `1` 到 `$(nproc)` 之间的正整数。传入 `0` 或越界值会被拒绝并回退为 `1`。
 - 构建类型由 `.rlproject/.rlconfig` 的 `debug_level` 决定。`release` 编译仍携带调试符号（如 `-g3 -gdwarf-2`），不执行 strip 会使产物体积显著增大；部署或打包前确认 `--strip=true`，并另行保留未剥离符号的 ELF 供 GDB 调试。
-- 构建完成后运行 `rl-build symbolcheck --platforms=<PLATFORM>`，并配合交叉 `readelf -d` 核对无未解析符号和多余共享库依赖。
+- 构建完成后运行 `rl-build symbolcheck --platforms=<PLATFORM>`，配合交叉 `readelf -h` 与 `readelf -d` 核对目标架构和动态依赖。另用交叉 `nm -D --undefined-only` 提取全部 `U` 符号，与当前 SDK 目标架构的 `symbol.c`、`libvpmpdm.so` 和 `libcextern.so` 导出集合比对，确认不依赖未加载的可选 `.ko` 模块符号。
 - 当前版本 `rl-build package` 只打印完成提示而不生成归档，实际打包走 `rl-package package` 或 Armory 打包流程（见 [armory.md](armory.md)）。
 
 ## 依赖安装与设备上传

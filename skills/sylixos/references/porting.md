@@ -14,17 +14,27 @@
 不要仅凭 SDK 头文件存在声明就假定接口可用。SylixOS 头文件声明了大量 POSIX 接口，其中部分在内核中是返回 `ENOSYS` 的空桩。评估可行性与编写适配层前，核对当前 `libsylixos` 源码、RealEvo 的 `config/automake/config.site-sylixos` 并在目标板实测。
 
 - 进程创建：`fork()` 头文件有声明但内核实现返回 `ENOSYS`，不存在复制当前地址空间的路径，进程创建须改用 `posix_spawn` 或 `exec`。
+- 可选内核模块符号。SylixOS 应用以 `-shared` 链接，链接期不拦截未定义符号。例如 SysV SHM 接口 `shmget`、`shmat`、`shmdt` 和 `shmctl` 位于可选模块 `xsiipc.ko`，不在基线 `symbol.c` 导出表中。目标板未加载对应模块时运行期会报 `[ld] can not find symbol`。应比对 `nm -D --undefined-only` 的全部 `U` 符号与当前 SDK `symbol.c`、`libvpmpdm.so`、`libcextern.so` 导出表，优先通过上游开关（如 `CONFIG_NO_SHM`）裁剪可选特性。
 - 其他常见缺失或桩接口：`vfork`、`epoll_create*`、`openat` 等 `*at` 文件接口、`sendfile`、`link` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。
 
 ## 平台 API 差异核对点
 
 | 差异点 | 核对内容 | 适配边界 |
 | --- | --- | --- |
-| `cpuset`、线程命名、CPU 数量 | 类型布局、函数原型、名称长度限制、在线 CPU 查询 | 勿按名直接 `typedef` 或假定原型相同 |
+| `cpuset`、线程命名、CPU 数量 | `sched_setaffinity` 调用 `vprocSetAffinity()` 改写整进程亲和度。未绑核线程调用 `_ThreadGetAffinity()` 返回全 0 的 `cpu_set_t`（含义为任意核可调度）。 | 当前线程绑核改用 `pthread_setaffinity_np(pthread_self(), ...)`。读取 `cpu_set_t` 后若全 0 且后续逻辑遍历置位核，将其展开为 `0` 到 `sysconf(_SC_NPROCESSORS_CONF) - 1`。 |
 | `thr_self` 与 `pthread_self` | 调用方需要内核线程 ID 还是 `pthread` 句柄 | 不可仅凭“线程 ID”字样互换 |
 | `MADV_NOCORE` 与 `MADV_DONTDUMP` | SDK 定义、运行支持及安全与功能要求 | 勿设为 `0` 掩盖缺失，仅按允许降级方案处理 |
 | `optarg` 与 `optind` | 头文件实现为宏、TLS 还是外部变量 | 采用实际声明，勿复制他处 `extern` |
 | `SCHED_OTHER` 与 `SCHED_RR` | 当前常量定义与实际调度语义 | 数值相等时处理 `switch` 重复 `case`，勿据此假定策略等价 |
+
+## 跨架构扩展（含 x86-64）
+
+已有 ARM64 移植项目扩展到 x86-64 或其他架构时，按以下顺序核对并验证。
+
+1. 核对多架构构建与打包配置。检查 `.rlproject/.rlconfig` 的 `platform` 字段、`Makefile` 工具链 `PATH` 追加逻辑、`armory.json` 或 `.armoryrc.json` 以及打包脚本，去掉 `ARM64_GENERIC` 或 `platforms[0]` 硬编码。
+2. 核对静态 ELF 与基线符号。运行交叉 `readelf -h` 确认目标架构（x86-64 须为 `ELF64` 和 `Advanced Micro Devices X86-64`）。用 `nm -D --undefined-only` 提取全部 `U` 符号，与对应架构 `symbol.c`、`libvpmpdm.so` 和 `libcextern.so` 求差集并确保差集为空。
+3. 排查新激活的架构分支与线程生命周期。检索上游 `__x86_64__`、`cpuid`、`rdtsc`、SSE 和 `long double` 分支，核对其兼容 `sylixos.toolchain.cmake` 的 `-m64 -mno-red-zone -mlong-double-64` 选项。同步复核线程 CPU 亲和度与后台线程退出回收逻辑。
+4. 在目标板隔离目录实测。先只读执行 `uname -a`、`modules`、`cat /etc/profile`、`df` 与 `ll /` 确认内核、已加载 `.ko`、`VPROC_EXIT_FORCE` 和可写挂载点。再上传二进制到独立临时目录测试常规路径、x86-64 专属路径和异常退出码，测完删除临时目录。
 
 ## 通用内核与 POSIX 历史坑
 
@@ -51,3 +61,9 @@
 
 - 历史记录中 `SOCK_NONBLOCK` 与 `accept4` 可能只改 lwIP 状态而未同步 VFS `O_NONBLOCK`。核对 `fcntl` 状态与实际阻塞行为，确认失效时再显式设 `O_NONBLOCK` 或 `FD_CLOEXEC`，勿无条件改写所有描述符。
 - 检查事件后端 `POLLIN`、`POLLOUT`、超时、唤醒及 `poll` 是否经 `pselect` 实现，勿伪造就绪或缩短轮询间隔。
+
+### `VPROC_EXIT_FORCE="1"` 下残留后台线程触发 `SIGKILL`
+
+- 目标板 `/etc/profile` 开启 `VPROC_EXIT_FORCE="1"` 时，主线程从 `main()` 返回会进入 `vprocExit()`。该流程早于 `vprocAtExit()` 执行 `vprocThreadKill()`，向残留子线程发送 `SIGKILL`。子线程在 `__signalKillHandle()` 中调用 `vprocSetImmediatelyTerm(pid, SIGKILL)` 写入 `VP_iExitSignal = 9`，导致父进程 `waitpid()` 收到 `status = 2304`（`0x0900`），覆盖正常的 `exit(0)`。
+- 凡是自建后台线程池或应用内 AIO 工作线程的程序，必须在 `main()` 返回前主动唤醒并通过 `API_ThreadJoin` 或 `pthread_join` 回收全部后台线程，不能放到 `atexit()` 或析构函数中。
+- 验证子进程真实退出状态时，使用 `posix_spawn` 配合 `waitpid` 校验 `WIFEXITED(status)` 和 `WEXITSTATUS(status)`，不以 ttinyShell 的 `echo $?` 作为唯一依据。

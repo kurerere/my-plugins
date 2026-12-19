@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "develop",
-      "description": "提交、需求完善与写作",
+      "description": "提交、需求完善、写作与性能优化",
       "source": "./",
       "strict": false,
       "skills": [
@@ -14,7 +14,8 @@
         "./skills/tech-docs",
         "./skills/repo-docs",
         "./skills/doc-review",
-        "./skills/refine-requirements"
+        "./skills/refine-requirements",
+        "./skills/performance-optimization"
       ]
     },
     {

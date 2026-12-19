@@ -9,6 +9,7 @@
 - `commit` 合并原 `git-commit`、`ecsd-commit`；`refine-requirements` 原名 `features-full`。名称变化不代表安装器会自动删除旧入口。
 - `tech-docs` 原名 `evidence-first-docs`，起于昇腾 310B CRI/CDI 挂载手册的返工。这些经历提供写作线索，不构成通用措辞规则。
 - `tech-docs`、`repo-docs` 与 `doc-review` 参考了 `deepseek-harness` 的文档分层、升级指南、决策记录生命周期与过程视角残留清理思路，以及 `pstack` 的文档模式和去 AI 味原则，均已去掉上游仓库耦合改写为通用技能。
+- `performance-optimization` 整理自外部性能优化指南，已移除上游平台元数据并按本仓库规范整理。
 
 Matt、飞书、Impeccable、Archify、shadcn 等第三方原版继续从原来源安装，不重复发布。`rag-smart-qa` 来源为本地 Hermes（AcoPilot 内置）技能库，不在本仓库维护，已安装的全局版本保留。
 

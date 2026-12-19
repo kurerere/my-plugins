@@ -11,9 +11,7 @@
       "strict": false,
       "skills": [
         "./skills/commit",
-        "./skills/tech-docs",
-        "./skills/repo-docs",
-        "./skills/doc-review",
+        "./skills/dev-writing",
         "./skills/refine-requirements",
         "./skills/performance-optimization"
       ]

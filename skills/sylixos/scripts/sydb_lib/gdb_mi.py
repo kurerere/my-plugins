@@ -241,6 +241,8 @@ def gdb_inspect(
             raise RuntimeError(f"debug server failed to listen on port {port}")
         sess.start()
         sess.cmd(f"-file-exec-and-symbols {elf}")
+        if target_arch == "x86_64":
+            sess.cmd("-gdb-set architecture i386:x86-64")
         if use_sysroot and os.path.isdir(use_sysroot):
             sess.cmd(f"-gdb-set sysroot {use_sysroot}")
         sess.cmd("-gdb-set pagination off")

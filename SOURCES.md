@@ -2,6 +2,7 @@
 
 个人技能整理自全局安装，以及 `_mksh`、`ecsd++`、`ecsd2`、`sbase`、`cmd_relic`、Node 等工作区中的自定义内容。
 
+- `sydb` 为自研 SylixOS 高速操作工具（来自 `agent_sydb`），随技能分发零依赖 `sydb.py`（Python 3 标准库）与预编译 `boardd-arm64`。
 - `sylixos` 合并原 `ecs-docs`、`jsre-api`、`sylixos-usage`、`vsoa-docs`、`realevo-stream`、`sylixos-ext-skill`、`sylixos-gdb`、`sylixos-porting`、`armory-usage`。FTP/Telnet 脚本由原技能迁入，后续在本仓库维护。其中 RealEvo-Stream CLI（`rl-*`）、C/C++ 移植工作流与 Armory 打包发布边界整理自实际 SylixOS 移植实践与本机工具核对，已剥离项目特定路径与命名。
 - 底层 SylixOS、ECS、JSRE、VSOA、Armory 手册，以及 RealEvo 原适配器不进入公开仓库，原本地资料目录和许可信息保留。
 - `porting.md` 中的内核与 POSIX 历史移植坑缺少随包发布的完整版本与原始验证资料，仅作为调查线索维护，不能据此声称当前方案已验证。

@@ -1,0 +1,57 @@
+import socket
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sydb"
+sys.path.insert(0, str(SKILL_DIR / "scripts"))
+
+from sydb_lib import bootstrap, protocol as proto
+from sydb_lib.serial_proxy import TelnetFilter
+
+
+class TestSydbSkill(unittest.TestCase):
+    def test_bundled_boardd_path(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            p = bootstrap.repo_default_boardd()
+        self.assertEqual(p.resolve(), (SKILL_DIR / "bin" / "boardd-arm64").resolve())
+        self.assertTrue(p.is_file())
+
+    def test_frame_roundtrip(self):
+        a, b = socket.socketpair()
+        try:
+            payload = proto.tlv_str(proto.TAG_PATH, "/tmp/x") + proto.tlv_u32(proto.TAG_PID, 123)
+            t = threading.Thread(target=proto.send_frame, args=(a, proto.OP_PING, 7, payload))
+            t.start()
+            op, flags, seq, got = proto.recv_frame(b)
+            t.join(timeout=2.0)
+            self.assertEqual((op, flags, seq), (proto.OP_PING, 0, 7))
+            items = proto.decode_tlv(got)
+            self.assertEqual(proto.tlv_get_str(items, proto.TAG_PATH), "/tmp/x")
+            self.assertEqual(proto.tlv_get_u32(items, proto.TAG_PID), 123)
+        finally:
+            a.close()
+            b.close()
+
+    def test_telnet_filter_reset(self):
+        flt = TelnetFilter()
+        self.assertEqual(flt.feed(bytes([255, 251])), b"")
+        flt.reset()
+        self.assertEqual(flt.feed(b"ok"), b"ok")
+
+    def test_cli_help(self):
+        r = subprocess.run(
+            [sys.executable, str(SKILL_DIR / "scripts" / "sydb.py"), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sync", r.stdout)
+        self.assertIn("gdb", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

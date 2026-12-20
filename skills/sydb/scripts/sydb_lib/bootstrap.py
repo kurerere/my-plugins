@@ -1,0 +1,242 @@
+import hashlib
+import ftplib
+import json
+import os
+import secrets
+import socket
+import time
+from pathlib import Path
+
+from . import protocol as proto
+
+DEFAULT_PORT = 23987
+DEFAULT_REMOTE_DIR = "/tmp/.sydb"
+DEFAULT_REMOTE_BIN = f"{DEFAULT_REMOTE_DIR}/boardd"
+STATE_DIR = Path.home() / ".cache" / "sydb" / "boards"
+
+
+def repo_default_boardd() -> Path:
+    env_bin = os.environ.get("SYDB_BOARDD_BIN", "")
+    if env_bin:
+        return Path(env_bin)
+    return Path(__file__).resolve().parents[2] / "bin" / "boardd-arm64"
+
+
+def local_boardd_sha256(bin_path: Path | None = None) -> str:
+    p = bin_path or repo_default_boardd()
+    if not p.is_file():
+        return ""
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def state_path(host: str) -> Path:
+    safe = host.replace(":", "_").replace("/", "_")
+    return STATE_DIR / f"{safe}.json"
+
+
+def load_board_state(host: str) -> dict:
+    p = state_path(host)
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_board_state(host: str, data: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    p = state_path(host)
+    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def clear_board_state(host: str) -> None:
+    p = state_path(host)
+    if p.exists():
+        p.unlink()
+
+
+def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) -> dict | None:
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        return None
+    try:
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if token:
+            proto.send_frame(sock, proto.OP_AUTH, 1, proto.tlv_str(proto.TAG_TOKEN, token))
+            _, flags, _, payload = proto.recv_frame(sock)
+            if flags & proto.FLAG_ERROR:
+                return None
+        proto.send_frame(sock, proto.OP_PING, 2, b"")
+        _, flags, _, payload = proto.recv_frame(sock)
+        if flags & proto.FLAG_ERROR:
+            return None
+        items = proto.decode_tlv(payload)
+        return {
+            "version": proto.tlv_get_u32(items, proto.TAG_VERSION),
+            "arch": proto.tlv_get_str(items, proto.TAG_ARCH),
+            "pid": proto.tlv_get_u32(items, proto.TAG_PID),
+            "caps": proto.tlv_get_u32(items, proto.TAG_CAPS),
+        }
+    except Exception:
+        return None
+    finally:
+        sock.close()
+
+
+def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_path: str, timeout: float = 10.0) -> None:
+    ftp = ftplib.FTP()
+    ftp.connect(host, 21, timeout=timeout)
+    try:
+        ftp.login(user, password)
+        ftp.voidcmd("TYPE I")
+        remote_dir = os.path.dirname(remote_path)
+        parts = [p for p in remote_dir.split("/") if p]
+        cur = ""
+        for part in parts:
+            cur = f"{cur}/{part}"
+            try:
+                ftp.mkd(cur)
+            except ftplib.error_perm:
+                pass
+        try:
+            resp = ftp.sendcmd(f"DELE {remote_path}")
+            _ = resp
+        except ftplib.error_perm:
+            pass
+        with local_path.open("rb") as f:
+            ftp.storbinary(f"STOR {remote_path}", f)
+    finally:
+        try:
+            ftp.quit()
+        except Exception:
+            ftp.close()
+
+
+def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeout: float = 8.0) -> None:
+    sock = socket.create_connection((host, 23), timeout=timeout)
+    try:
+        def read_until(patterns: tuple[bytes, ...], wait: float) -> bytes:
+            sock.settimeout(wait)
+            buf = bytearray()
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                i = 0
+                raw = bytes(chunk)
+                while i < len(raw):
+                    if raw[i] == 255 and i + 2 < len(raw):
+                        cmd, opt = raw[i + 1], raw[i + 2]
+                        if cmd == 251:
+                            sock.sendall(bytes([255, 254, opt]))
+                        elif cmd == 253:
+                            sock.sendall(bytes([255, 252, opt]))
+                        i += 3
+                    else:
+                        buf.append(raw[i])
+                        i += 1
+                data = bytes(buf)
+                if any(pat in data for pat in patterns):
+                    return data
+            return bytes(buf)
+
+        read_until((b"login:", b"Login:"), 5.0)
+        sock.sendall((user + "\r\n").encode("utf-8"))
+        read_until((b"Password:", b"password:"), 5.0)
+        sock.sendall((password + "\r\n").encode("utf-8"))
+        read_until((b"#", b"$", b">"), 5.0)
+        for cmd in commands:
+            sock.sendall((cmd + "\r\n").encode("utf-8"))
+            read_until((b"#", b"$", b">"), 4.0)
+    finally:
+        sock.close()
+
+
+def ensure_boardd(
+    host: str,
+    port: int = DEFAULT_PORT,
+    token: str = "",
+    user: str = "",
+    password: str = "",
+    boardd_bin: Path | None = None,
+    remote_bin: str = DEFAULT_REMOTE_BIN,
+    force: bool = False,
+) -> dict:
+    user = user or os.environ.get("SYLIXOS_USER", "root")
+    password = password or os.environ.get("SYLIXOS_PASSWORD", "root")
+    saved = load_board_state(host)
+    use_token = token or saved.get("token", "")
+    use_port = port if port else saved.get("port", DEFAULT_PORT)
+    bin_path = boardd_bin or repo_default_boardd()
+    local_sha = local_boardd_sha256(bin_path)
+    need_upgrade = bool(
+        not force
+        and local_sha
+        and saved.get("port") == use_port
+        and saved.get("bin_sha256")
+        and saved.get("bin_sha256") != local_sha
+    )
+
+    if force or need_upgrade:
+        old_tok = token or saved.get("token", "")
+        old_port = port if port else saved.get("port", DEFAULT_PORT)
+        if probe_boardd(host, old_port, old_tok, timeout=0.6) is not None:
+            try:
+                sock = socket.create_connection((host, old_port), timeout=1.0)
+                try:
+                    if old_tok:
+                        proto.send_frame(sock, proto.OP_AUTH, 1, proto.tlv_str(proto.TAG_TOKEN, old_tok))
+                        proto.recv_frame(sock)
+                    proto.send_frame(sock, proto.OP_SHUTDOWN, 2, b"")
+                    proto.recv_frame(sock)
+                finally:
+                    sock.close()
+                time.sleep(0.2)
+            except Exception:
+                pass
+    if not force and not need_upgrade:
+        info = probe_boardd(host, use_port, use_token, timeout=1.0)
+        if info is not None:
+            return {"host": host, "port": use_port, "token": use_token, "bootstrapped": False, "info": info}
+
+    if not bin_path.is_file():
+        raise FileNotFoundError(f"boardd binary not found: {bin_path}")
+
+    new_token = token or secrets.token_hex(16)
+    _ftp_upload(host, user, password, bin_path, remote_bin)
+    launch = f"{remote_bin} --port {use_port} --token {new_token} --pidfile {DEFAULT_REMOTE_DIR}/boardd.pid&"
+    _telnet_exec(host, user, password, [f"chmod 755 {remote_bin}", launch])
+
+    deadline = time.monotonic() + 5.0
+    info = None
+    while time.monotonic() < deadline:
+        info = probe_boardd(host, use_port, new_token, timeout=0.8)
+        if info is not None:
+            break
+        time.sleep(0.1)
+    if info is None:
+        raise RuntimeError(f"boardd failed to become ready on {host}:{use_port}")
+
+    state = {
+        "host": host,
+        "port": use_port,
+        "token": new_token,
+        "remote_bin": remote_bin,
+        "bin_sha256": local_sha,
+    }
+    save_board_state(host, state)
+    return {"host": host, "port": use_port, "token": new_token, "bootstrapped": True, "upgraded": need_upgrade, "info": info}

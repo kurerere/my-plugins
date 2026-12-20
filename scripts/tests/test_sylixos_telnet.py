@@ -178,7 +178,18 @@ class TelnetTests(unittest.TestCase):
                         contextlib.redirect_stdout(stdout):
                     code = telnet.main(argv)
                 self.assertEqual(code, 0)
-                self.assertEqual(stdout.getvalue(), "==> [1/2] cmd1\nout1\n==> [2/2] cmd2\nout2\n")
+                self.assertEqual(stdout.getvalue(), "out1\nout2\n")
+
+        sock_h = self.connection([
+            b"cmd1\r\nout1\r\n" + PROMPT.encode(),
+            b"cmd2\r\nout2\r\n" + PROMPT.encode(),
+        ])
+        stdout_h = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_h), \
+                contextlib.redirect_stdout(stdout_h):
+            code_h = telnet.main(["--headers", "127.0.0.1", "-c", "cmd1", "-c", "cmd2"])
+        self.assertEqual(code_h, 0)
+        self.assertEqual(stdout_h.getvalue(), "==> [1/2] cmd1\nout1\n==> [2/2] cmd2\nout2\n")
 
         sock = self.connection([
             b"cmd1\r\nout1\r\n" + PROMPT.encode(),
@@ -247,8 +258,19 @@ class TelnetTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = telnet.main(["--no-fail-on-shell-error", "-c", "badcmd", "-c", "nextcmd", "127.0.0.1"])
         self.assertEqual(code, 0)
-        self.assertEqual(stdout.getvalue(), "==> [1/2] badcmd\n[sh]command not found.\n==> [2/2] nextcmd\ndone\n")
+        self.assertEqual(stdout.getvalue(), "[sh]command not found.\ndone\n")
         self.assertEqual(stderr.getvalue(), "")
+
+        sock_h = self.connection([
+            b"badcmd\r\n[sh]command not found.\r\n" + PROMPT.encode(),
+            b"nextcmd\r\ndone\r\n" + PROMPT.encode(),
+        ])
+        stdout_h = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_h), \
+                contextlib.redirect_stdout(stdout_h), contextlib.redirect_stderr(io.StringIO()):
+            code_h = telnet.main(["--no-fail-on-shell-error", "--headers", "-c", "badcmd", "-c", "nextcmd", "127.0.0.1"])
+        self.assertEqual(code_h, 0)
+        self.assertEqual(stdout_h.getvalue(), "==> [1/2] badcmd\n[sh]command not found.\n==> [2/2] nextcmd\ndone\n")
 
         sock_nh = self.connection([
             b"badcmd\r\n[sh]command not found.\r\n" + PROMPT.encode(),
@@ -777,7 +799,17 @@ class TelnetTests(unittest.TestCase):
         with patch.object(telnet.socket, "create_connection", return_value=sock_m), \
                 contextlib.redirect_stdout(stdout_m):
             code_m = telnet.main(["--grep", "target", "127.0.0.1", "-c", "c1", "-c", "c2"])
-        self.assertEqual((code_m, stdout_m.getvalue()), (0, "==> [2/2] c2\nbeta target\n"))
+        self.assertEqual((code_m, stdout_m.getvalue()), (0, "beta target\n"))
+
+        sock_mh = self.connection([
+            b"c1\r\nalpha\r\n" + PROMPT.encode(),
+            b"c2\r\nbeta target\r\n" + PROMPT.encode(),
+        ])
+        stdout_mh = io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_mh), \
+                contextlib.redirect_stdout(stdout_mh):
+            code_mh = telnet.main(["--headers", "--grep", "target", "127.0.0.1", "-c", "c1", "-c", "c2"])
+        self.assertEqual((code_mh, stdout_mh.getvalue()), (0, "==> [2/2] c2\nbeta target\n"))
 
         # --head / --tail / combined --head --tail
         five_lines = b"cmd\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5\r\n" + PROMPT.encode()
@@ -911,7 +943,7 @@ class TelnetTests(unittest.TestCase):
         stdout_nl = io.StringIO()
         with patch.object(telnet.socket, "create_connection", return_value=sock_nl), \
                 contextlib.redirect_stdout(stdout_nl):
-            code_nl = telnet.main(["127.0.0.1", "-c", "cmd1", "-c", "cmd2"])
+            code_nl = telnet.main(["--headers", "127.0.0.1", "-c", "cmd1", "-c", "cmd2"])
         self.assertEqual((code_nl, stdout_nl.getvalue()), (0, "==> [1/2] cmd1\nno_nl\n==> [2/2] cmd2\nok\n"))
 
         # --continue-on-error executes remaining commands and still returns 3
@@ -927,12 +959,27 @@ class TelnetTests(unittest.TestCase):
         self.assertEqual(code_ce, 3)
         self.assertEqual(
             stdout_ce.getvalue(),
-            "==> [1/3] badcmd\n[sh]command not found.\n==> [2/3] cmd2\nok2\n==> [3/3] cmd3\nok3\n",
+            "[sh]command not found.\nok2\nok3\n",
         )
         self.assertIn("shell error on 'badcmd'", stderr_ce.getvalue())
         self.assertEqual(
             [c.args[0] for c in sock_ce.sendall.call_args_list],
             [b"root\n", b"root\n", b"badcmd\n", b"cmd2\n", b"cmd3\n"],
+        )
+
+        sock_ce_h = self.connection([
+            b"badcmd\r\n[sh]command not found.\r\n" + PROMPT.encode(),
+            b"cmd2\r\nok2\r\n" + PROMPT.encode(),
+            b"cmd3\r\nok3\r\n" + PROMPT.encode(),
+        ])
+        stdout_ce_h, stderr_ce_h = io.StringIO(), io.StringIO()
+        with patch.object(telnet.socket, "create_connection", return_value=sock_ce_h), \
+                contextlib.redirect_stdout(stdout_ce_h), contextlib.redirect_stderr(stderr_ce_h):
+            code_ce_h = telnet.main(["--continue-on-error", "--headers", "127.0.0.1", "-c", "badcmd", "-c", "cmd2", "-c", "cmd3"])
+        self.assertEqual(code_ce_h, 3)
+        self.assertEqual(
+            stdout_ce_h.getvalue(),
+            "==> [1/3] badcmd\n[sh]command not found.\n==> [2/3] cmd2\nok2\n==> [3/3] cmd3\nok3\n",
         )
 
     def test_tail_option_merging_after_ip_and_cmd(self):

@@ -1061,7 +1061,7 @@ def make_parser(include_ip=True, suppress_defaults=False):
         const=True,
         dest="headers",
         default=opt_default(None),
-        help="print '==> [i/N] <cmd>' section headers (CLI default: enabled when multiple -c commands)",
+        help="print '==> [i/N] <cmd>' section headers (CLI default: disabled)",
     )
     parser.add_argument(
         "--no-headers",
@@ -1069,7 +1069,7 @@ def make_parser(include_ip=True, suppress_defaults=False):
         const=False,
         dest="headers",
         default=opt_default(None),
-        help="suppress '==> [i/N] <cmd>' section headers",
+        help="suppress '==> [i/N] <cmd>' section headers (default)",
     )
     parser.add_argument(
         "--keep-ansi",
@@ -1229,7 +1229,7 @@ def main(argv=None):
         tail_lines=args.tail,
         max_lines=max_lines,
         max_bytes=max_bytes,
-        headers="auto" if args.headers is None else args.headers,
+        headers=False if args.headers is None else args.headers,
         continue_on_error=args.continue_on_error,
     )
 

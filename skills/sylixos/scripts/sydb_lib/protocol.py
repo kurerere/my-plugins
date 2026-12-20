@@ -34,6 +34,12 @@ OP_PROC_SPAWN = 0x32
 OP_PROC_STATUS = 0x33
 OP_PROC_KILL = 0x34
 
+OP_KPROBE_SUMMARY = 0x40
+OP_KPROBE_THREADS = 0x41
+OP_KPROBE_SYM = 0x42
+OP_KPROBE_LOG = 0x43
+OP_KPROBE_CPUS = 0x44
+
 TAG_STATUS = 0x0001
 TAG_ERRMSG = 0x0002
 TAG_TOKEN = 0x0003
@@ -101,6 +107,65 @@ TAG_ALIVE = 0x004E
 TAG_GREP = 0x004F
 TAG_RAW_STATUS = 0x0050
 
+TAG_KP_ABI_VERSION = 0x0060
+TAG_KP_KERNEL_VERSION = 0x0061
+TAG_KP_VER_INFO = 0x0062
+TAG_KP_CPU_NUM = 0x0063
+TAG_KP_CPU_UP_NUM = 0x0064
+TAG_KP_THREAD_NUM = 0x0065
+TAG_KP_CPU_USAGE_ON = 0x0066
+TAG_KP_LOG_ATTACHED = 0x0067
+TAG_KP_LOG_RING_SIZE = 0x0068
+TAG_KP_UPTIME_TICKS = 0x0069
+TAG_KP_TICK_FREQ = 0x006A
+TAG_KP_LOG_TOTAL = 0x006B
+TAG_KP_PAGE_SIZE = 0x006C
+TAG_KP_KHEAP_TOTAL = 0x006D
+TAG_KP_KHEAP_USED = 0x006E
+TAG_KP_KHEAP_FREE = 0x006F
+TAG_KP_KHEAP_MAX = 0x0070
+TAG_KP_KHEAP_SEGS = 0x0071
+TAG_KP_SHEAP_TOTAL = 0x0072
+TAG_KP_SHEAP_USED = 0x0073
+TAG_KP_SHEAP_FREE = 0x0074
+TAG_KP_SHEAP_MAX = 0x0075
+TAG_KP_SHEAP_SEGS = 0x0076
+TAG_KP_VMM_PHY_TOTAL = 0x0077
+TAG_KP_VMM_PHY_FREE = 0x0078
+TAG_KP_VMM_ABORT = 0x0079
+TAG_KP_VMM_PAGE_FAIL = 0x007A
+TAG_KP_VMM_PAGE_LACK = 0x007B
+TAG_KP_VMM_MAP_ERR = 0x007C
+TAG_KP_VMM_SWP = 0x007D
+
+TAG_KP_TID = 0x0080
+TAG_KP_NAME = 0x0081
+TAG_KP_PRIO = 0x0082
+TAG_KP_CPU_ID = 0x0083
+TAG_KP_CPU_TICKS = 0x0084
+TAG_KP_CPU_PERMILLE = 0x0085
+TAG_KP_KERN_PERMILLE = 0x0086
+TAG_KP_WAKEUP_LEFT = 0x0087
+TAG_KP_STACK_SIZE = 0x0088
+TAG_KP_STACK_USED = 0x0089
+TAG_KP_STACK_FREE = 0x008A
+TAG_KP_LAST_ERROR = 0x008B
+TAG_KP_LOCK_CNT = 0x008C
+TAG_KP_SAFE_CNT = 0x008D
+TAG_KP_PAGE_FAULTS = 0x008E
+TAG_KP_ONLY_BLOCKED = 0x008F
+TAG_KP_INCLUDE_STACK = 0x0090
+TAG_KP_TOTAL = 0x0091
+
+TAG_KP_FOUND = 0x0092
+TAG_KP_SYM_ADDR = 0x0093
+TAG_KP_SYM_FLAG = 0x0094
+TAG_KP_SINCE_SEQ = 0x0095
+TAG_KP_DROPPED = 0x0096
+TAG_KP_IS_UP = 0x0097
+TAG_KP_IS_IDLE = 0x0098
+TAG_KP_BOGOMIPS = 0x0099
+
 
 class SydbError(RuntimeError):
     def __init__(self, code: int, message: str):
@@ -131,6 +196,10 @@ def tlv_i32(tag: int, val: int) -> bytes:
 
 def tlv_u64(tag: int, val: int) -> bytes:
     return tlv_raw(tag, struct.pack(">Q", val & 0xFFFFFFFFFFFFFFFF))
+
+
+def tlv_i64(tag: int, val: int) -> bytes:
+    return tlv_raw(tag, struct.pack(">q", val))
 
 
 def decode_tlv(data: bytes) -> list[tuple[int, bytes]]:
@@ -178,6 +247,11 @@ def tlv_get_i32(items, tag: int, default: int = 0) -> int:
 def tlv_get_u64(items, tag: int, default: int = 0) -> int:
     v = tlv_first(items, tag)
     return struct.unpack(">Q", v)[0] if v is not None and len(v) == 8 else default
+
+
+def tlv_get_i64(items, tag: int, default: int = 0) -> int:
+    v = tlv_first(items, tag)
+    return struct.unpack(">q", v)[0] if v is not None and len(v) == 8 else default
 
 
 def tlv_get_str(items, tag: int, default: str = "") -> str:

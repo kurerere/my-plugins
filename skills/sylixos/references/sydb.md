@@ -3,14 +3,14 @@
 通用前置参数：
 
 ```bash
-python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>] [--direct] [--json] <subcommand> ...
+python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>] [--arch <arm64|x86_64>] [--direct] [--json] <subcommand> ...
 ```
 
 ## 子命令一览
 
 ### 生命周期
 - `ping`：返回 `version`、`arch`、`pid`、`caps`（若 `/dev/board_probe` 存在则 `caps` 置 bit0）。
-- `bootstrap [--force]`：检查或强制重推 `boardd-arm64` 至 `/tmp/.sydb/boardd`。本地二进制 SHA-256 变化时即使不带 `--force` 也会自动停旧升级。
+- `bootstrap [--force]`：按目标架构检查或强制重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`。本地二进制 SHA-256 变化时即使不带 `--force` 也会自动停旧升级。
 - `shutdown`：通知板端 `boardd` 优雅退出并清理本地缓存状态。
 - `daemon start | stop | status`：管理宿主侧 Unix Socket 守护进程（`~/.cache/sydb/hostd.sock`），用于池化连接与常驻串口缓冲。
 
@@ -45,4 +45,13 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `gdb inspect --elf <local_elf> [--pid N | --exec <remote_bin>] [--port 23456] [--break SYM] [--eval EXPR]... [--sysroot DIR]`
 - `gdb bt --elf <local_elf> [--pid N | --exec <remote_bin>] [--port 23456] [--sysroot DIR]`
 - 注意全局 `--port` 为 `boardd` 端口，`gdb ... --port` 为调试服务端口，两者独立互不覆盖。
-- SylixOS 上无缓冲 MI 读取修复后，`gdb inspect` 端到端实测约 `1.5s`（含启动 `debug`、`-target-select`、断点命中与表达式求值）。
+- SylixOS 上无缓冲 MI 读取修复后，`gdb inspect` 端到端实测中位数约 `1.6 s`（含启动 `debug`、`-target-select`、断点命中与表达式求值）。
+
+### 内核探针（`board_probe-{arm64,x86_64}.ko`）
+- `kprobe load [--ko PATH]`：幂等检查 `ping()["caps"] & 1`，未加载时按目标架构上传匹配的 `board_probe-{arm64,x86_64}.ko` 并通过 `insmod` 安装到 `/tmp/.sydb/board_probe.ko`。模块采用静态 `.bss` 缓冲，零动态堆分配。
+- `kprobe unload [--module board_probe.ko]`：幂等检查 `ping()["caps"] & 1`，已加载时执行 `rmmod <module>` 卸载并复检 `/dev/board_probe` 已注销。**使用 `kprobe` 完毕后务必执行卸载，不要将探针模块长期留在目标板上**；卸载前确保没有其他命令正在打开 `/dev/board_probe`。
+- `kprobe summary`：返回内核版本、CPU 核数、线程数、uptime/tick 频率、内核/系统堆与 VMM 物理内存及缺页统计（合并 `kersys` 堆配置下 `sheap.total` 为 `0` 属正常现象）。
+- `kprobe threads [--pid N] [--blocked] [--no-stack] [--top N]`：遍历线程 TCB、CPU ticks/占用与栈水位（`stack_used`/`stack_free`）。
+- `kprobe sym (--name SYM | --addr HEX)`：正向查符号地址或反向定位最近符号与偏移。
+- `kprobe cpus`：返回各核 `is_up`、`is_idle`、`bogomips`。
+- `kprobe log [--since N] [--max-bytes 32768]`：读取通过 `API_LogFdAdd` 挂载到 `/dev/board_probe` 的 64 KiB 内核日志环形缓冲。

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sydb"
+SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sylixos"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
 from sydb_lib import bootstrap, protocol as proto
@@ -16,9 +16,17 @@ from sydb_lib.serial_proxy import TelnetFilter
 class TestSydbSkill(unittest.TestCase):
     def test_bundled_boardd_path(self):
         with mock.patch.dict("os.environ", {}, clear=True):
-            p = bootstrap.repo_default_boardd()
-        self.assertEqual(p.resolve(), (SKILL_DIR / "bin" / "boardd-arm64").resolve())
-        self.assertTrue(p.is_file())
+            for arch in ("arm64", "x86_64"):
+                p = bootstrap.repo_default_boardd(arch)
+                kp = bootstrap.repo_default_kprobe(arch)
+                self.assertEqual(p.resolve(), (SKILL_DIR / "bin" / f"boardd-{arch}").resolve())
+                self.assertTrue(p.is_file())
+                self.assertEqual(kp.resolve(), (SKILL_DIR / "bin" / f"board_probe-{arch}.ko").resolve())
+                self.assertTrue(kp.is_file())
+
+    def test_parse_cpuinfo_arch(self):
+        self.assertEqual(bootstrap.parse_cpuinfo_arch("CPU Family : ARM64(R) 64-Bits\n"), "arm64")
+        self.assertEqual(bootstrap.parse_cpuinfo_arch("CPU Family : x86-64(R) 64-Bits\n"), "x86_64")
 
     def test_frame_roundtrip(self):
         a, b = socket.socketpair()
@@ -51,6 +59,14 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("sync", r.stdout)
         self.assertIn("gdb", r.stdout)
+        self.assertIn("kprobe", r.stdout)
+        ru = subprocess.run(
+            [sys.executable, str(SKILL_DIR / "scripts" / "sydb.py"), "kprobe", "unload", "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ru.returncode, 0, ru.stderr)
+        self.assertIn("--module", ru.stdout)
 
 
 if __name__ == "__main__":

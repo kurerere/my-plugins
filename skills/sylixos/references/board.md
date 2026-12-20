@@ -5,7 +5,37 @@
 - 目标 IP、端口与测试约定取自当前项目或用户，项目有目标测试指南时先读。缺失主机或超时时只排查当前目标，绝不扫描网络或因失败换板。
 - 默认凭据为 `root` / `root`，仅在用户声明已改凭据或明确认证失败时询问。密码不写入命令行、日志或报告。
 
-## 随包脚本关键约束
+## 首选路径：`sydb.py`（arm64 与 x86-64）
+
+arm64 与 x86-64 目标板默认优先使用 `<SKILL_DIR>/scripts/sydb.py`（仅依赖 Python 3 标准库）。首次连接自动通过 Telnet 读取 `/proc/cpuinfo` 识别架构，再通过 FTP 上传匹配的 `<SKILL_DIR>/bin/boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd` 并拉起带鉴权的二进制长连接，本地二进制 SHA-256 变化时自动停旧重推。完整参数见 [sydb.md](sydb.md)。
+
+- **连接复用与环境**：执行 `sydb.py daemon start` 后，元数据、文件、执行、Shell、进程与 `kprobe` 命令经 `~/.cache/sydb/hostd.sock` 复用长连接，`--arch <arm64|x86_64>` 可跳过自动识别，`--direct` 强制直连，`--json` 输出结构化结果。可用 `SYDB_BOARD`、`SYDB_PORT`（默认 `23987`）、`SYDB_ARCH`、`SYDB_BOARDD_BIN`、`SYDB_KPROBE_KO`、`SYDB_GDB`、`SYDB_SYSROOT` 覆盖默认值。
+- **高频用法**：
+
+```bash
+python3 <SKILL_DIR>/scripts/sydb.py daemon start
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> ping
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> read /tmp/app.log --tail 50
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> grep "error" /tmp/app.log -i -C 2
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> patch /tmp/cfg.ini --old "8080" --new "9090"
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> put --verify local.bin /tmp/remote.bin
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> sync ./dist /tmp/dist --delete
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> exec --cwd /tmp --timeout 5000 -- /tmp/app --version
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shell "ts" --head 20
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe load
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe summary
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe unload
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> serial attach <SERIAL_HOST:PORT>
+```
+
+- **关键边界**：
+  - `exec` 走 `posix_spawnp` 加非阻塞双管道，支持环境变量、工作目录、大流量读写和超时 `SIGKILL`，用于 `/bin/*` 与业务 ELF。`shell` 走 `API_TShellExecBgEx` 且串行加锁，仅用于 `ts`/`mems`/`dmesg`/`netstat` 等 ttinyShell 内建命令。
+  - 默认端口 `23987` 若被旧进程或孤儿进程占用，直接显式传 `--port <空闲端口>`。
+  - **`board_probe.ko` 生命周期**：使用时通过 `insmod`（或 `sydb.py kprobe load`）按目标架构安装，**使用完毕后务必通过 `rmmod board_probe.ko`（或 `sydb.py kprobe unload`）卸载**，并确保卸载前没有打开 `/dev/board_probe` 的占用操作。随后删除远端临时目录与 `/tmp/.sydb`，并执行 `shutdown` 与 `daemon stop`。
+
+## 备用路径：`telnet_runner.py` 与 `ftp_client.py`
+
+以下场景回退使用备用脚本：目标不是 arm64 或 x86-64 架构、`/tmp` 不可写、`boardd` 无法拉起或认证异常、重启后需要 `--wait-ready` 等待恢复，或需要极简原始 Telnet 交互。
 
 完整参数见各脚本 `--help`。`ftp_client.py` 的全局选项（如 `--port`、`--timeout`、`-u`）必须放在 `<IP>` 之前；`telnet_runner.py` 兼容将选项放在 `<IP>` 之后（如 `<IP> -c ... --timeout 60`，但位置命令后勿再跟脚本选项，否则会并入远端命令）。
 

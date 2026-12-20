@@ -33,6 +33,12 @@ _BOARD_METHODS = {
     "proc_spawn",
     "proc_status",
     "proc_kill",
+    "kprobe_summary",
+    "kprobe_threads",
+    "kprobe_sym",
+    "kprobe_log",
+    "kprobe_cpus",
+    "kprobe_unload",
 }
 
 
@@ -45,16 +51,19 @@ class _State:
         self.stop_event = threading.Event()
 
 
-def _get_client_entry(state: _State, host: str, port: int, token: str) -> tuple[threading.Lock, BoardClient]:
+def _get_client_entry(state: _State, host: str, port: int, token: str, arch: str = "") -> tuple[threading.Lock, BoardClient]:
     key = (host, port)
     with state.mu:
         entry = state.clients.get(key)
         if entry is None:
-            cli = BoardClient(host, port, token)
+            cli = BoardClient(host, port, token, arch=arch)
             entry = (threading.Lock(), cli)
             state.clients[key] = entry
-        elif token:
-            entry[1].token = token
+        else:
+            if token:
+                entry[1].token = token
+            if arch:
+                entry[1].arch = arch
         return entry
 
 
@@ -79,11 +88,12 @@ def _handle_board_call(state: _State, req: dict) -> dict:
     host = req["host"]
     port = int(req.get("port", 23987))
     token = req.get("token", "")
+    arch = req.get("arch", "")
     method = req.get("method", "")
     if method not in _BOARD_METHODS:
         return {"ok": False, "error": f"unsupported method: {method}"}
     kwargs = _decode_b64_fields(method, req.get("kwargs") or {})
-    lock, cli = _get_client_entry(state, host, port, token)
+    lock, cli = _get_client_entry(state, host, port, token, arch)
     with lock:
         last_exc: Exception | None = None
         for attempt in range(2):

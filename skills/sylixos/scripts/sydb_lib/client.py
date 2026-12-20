@@ -5,15 +5,23 @@ import zlib
 from pathlib import Path
 
 from . import protocol as proto
-from .bootstrap import DEFAULT_PORT, clear_board_state, ensure_boardd, load_board_state, local_boardd_sha256
+from .bootstrap import (
+    DEFAULT_PORT,
+    clear_board_state,
+    ensure_boardd,
+    load_board_state,
+    local_boardd_sha256,
+    repo_default_kprobe,
+)
 
 
 class BoardClient:
-    def __init__(self, host: str, port: int = DEFAULT_PORT, token: str = "", timeout: float = 30.0):
+    def __init__(self, host: str, port: int = DEFAULT_PORT, token: str = "", timeout: float = 30.0, arch: str = ""):
         self.host = host
         self.port = port
         self.token = token
         self.timeout = timeout
+        self.arch = arch
         self.sock: socket.socket | None = None
         self.seq = 0
 
@@ -42,7 +50,8 @@ class BoardClient:
         saved = load_board_state(self.host)
         if not self.token and saved.get("port", DEFAULT_PORT) == self.port:
             self.token = saved.get("token", "")
-        local_sha = local_boardd_sha256()
+        cached_arch = self.arch or saved.get("arch", "")
+        local_sha = local_boardd_sha256(arch=cached_arch) if cached_arch else ""
         sha_ok = (
             not local_sha
             or not saved.get("bin_sha256")
@@ -56,7 +65,7 @@ class BoardClient:
                 if not auto_bootstrap:
                     raise
         if auto_bootstrap:
-            res = ensure_boardd(self.host, self.port, self.token)
+            res = ensure_boardd(self.host, self.port, self.token, arch=self.arch)
             self.token = res["token"]
             self.port = res["port"]
         self._open_and_auth(timeout=self.timeout)
@@ -603,3 +612,168 @@ class BoardClient:
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
             "signal": proto.tlv_get_i32(items, proto.TAG_SIGNAL),
         }
+
+    def kprobe_load(self, local_ko: str | Path | None = None, remote_ko: str = "/tmp/.sydb/board_probe.ko") -> dict:
+        info = self.ping()
+        if info.get("caps", 0) & 1:
+            return {"loaded": True, "already_loaded": True, "arch": info.get("arch", ""), "caps": info["caps"]}
+        arch = self.arch or info.get("arch", "arm64")
+        ko_path = Path(local_ko) if local_ko else repo_default_kprobe(arch)
+        if not ko_path.is_file():
+            raise FileNotFoundError(f"kprobe module not found: {ko_path}")
+        self.put_file(ko_path, remote_ko, mode=0o644)
+        res = self.shell_cmd(f"insmod {remote_ko}", timeout_ms=5000)
+        info2 = self.ping()
+        loaded = bool(info2.get("caps", 0) & 1)
+        if not loaded:
+            raise RuntimeError(f"insmod failed rc={res.get('exit_code')}: {res.get('stdout', '')}{res.get('stderr', '')}")
+        return {
+            "loaded": True,
+            "already_loaded": False,
+            "arch": info2.get("arch", arch),
+            "remote_ko": remote_ko,
+            "caps": info2["caps"],
+            "insmod_rc": res.get("exit_code", 0),
+        }
+
+    def kprobe_unload(self, module_name: str = "board_probe.ko") -> dict:
+        info = self.ping()
+        if (info.get("caps", 0) & 1) == 0:
+            return {"unloaded": True, "already_unloaded": True, "caps": info.get("caps", 0)}
+        res = self.shell_cmd(f"rmmod {module_name}", timeout_ms=5000)
+        info2 = self.ping()
+        if info2.get("caps", 0) & 1:
+            raise RuntimeError(f"rmmod failed rc={res.get('exit_code')}: {res.get('stdout', '')}{res.get('stderr', '')}")
+        return {
+            "unloaded": True,
+            "already_unloaded": False,
+            "module": module_name,
+            "caps": info2.get("caps", 0),
+            "rmmod_rc": res.get("exit_code", 0),
+        }
+
+    def kprobe_summary(self) -> dict:
+        items = self._call(proto.OP_KPROBE_SUMMARY)
+        return {
+            "abi_version": proto.tlv_get_u32(items, proto.TAG_KP_ABI_VERSION),
+            "kernel_version": proto.tlv_get_u32(items, proto.TAG_KP_KERNEL_VERSION),
+            "ver_info": proto.tlv_get_str(items, proto.TAG_KP_VER_INFO),
+            "cpu_num": proto.tlv_get_u32(items, proto.TAG_KP_CPU_NUM),
+            "cpu_up_num": proto.tlv_get_u32(items, proto.TAG_KP_CPU_UP_NUM),
+            "thread_num": proto.tlv_get_u32(items, proto.TAG_KP_THREAD_NUM),
+            "cpu_usage_on": bool(proto.tlv_get_u32(items, proto.TAG_KP_CPU_USAGE_ON)),
+            "log_attached": bool(proto.tlv_get_u32(items, proto.TAG_KP_LOG_ATTACHED)),
+            "log_ring_size": proto.tlv_get_u32(items, proto.TAG_KP_LOG_RING_SIZE),
+            "uptime_ticks": proto.tlv_get_u64(items, proto.TAG_KP_UPTIME_TICKS),
+            "tick_freq": proto.tlv_get_u64(items, proto.TAG_KP_TICK_FREQ),
+            "log_total_bytes": proto.tlv_get_u64(items, proto.TAG_KP_LOG_TOTAL),
+            "page_size": proto.tlv_get_u64(items, proto.TAG_KP_PAGE_SIZE),
+            "kheap": {
+                "total": proto.tlv_get_u64(items, proto.TAG_KP_KHEAP_TOTAL),
+                "used": proto.tlv_get_u64(items, proto.TAG_KP_KHEAP_USED),
+                "free": proto.tlv_get_u64(items, proto.TAG_KP_KHEAP_FREE),
+                "max_used": proto.tlv_get_u64(items, proto.TAG_KP_KHEAP_MAX),
+                "segs": proto.tlv_get_u64(items, proto.TAG_KP_KHEAP_SEGS),
+            },
+            "sheap": {
+                "total": proto.tlv_get_u64(items, proto.TAG_KP_SHEAP_TOTAL),
+                "used": proto.tlv_get_u64(items, proto.TAG_KP_SHEAP_USED),
+                "free": proto.tlv_get_u64(items, proto.TAG_KP_SHEAP_FREE),
+                "max_used": proto.tlv_get_u64(items, proto.TAG_KP_SHEAP_MAX),
+                "segs": proto.tlv_get_u64(items, proto.TAG_KP_SHEAP_SEGS),
+            },
+            "vmm": {
+                "phy_total": proto.tlv_get_u64(items, proto.TAG_KP_VMM_PHY_TOTAL),
+                "phy_free": proto.tlv_get_u64(items, proto.TAG_KP_VMM_PHY_FREE),
+                "abort_cnt": proto.tlv_get_i64(items, proto.TAG_KP_VMM_ABORT),
+                "page_fail_cnt": proto.tlv_get_i64(items, proto.TAG_KP_VMM_PAGE_FAIL),
+                "page_lack_cnt": proto.tlv_get_i64(items, proto.TAG_KP_VMM_PAGE_LACK),
+                "map_err_cnt": proto.tlv_get_i64(items, proto.TAG_KP_VMM_MAP_ERR),
+                "swp_cnt": proto.tlv_get_i64(items, proto.TAG_KP_VMM_SWP),
+            },
+        }
+
+    def kprobe_threads(
+        self,
+        pid: int = -1,
+        blocked_only: bool = False,
+        include_stack: bool = True,
+        top: int = 0,
+    ) -> dict:
+        p = bytearray()
+        p += proto.tlv_i32(proto.TAG_PID, pid)
+        p += proto.tlv_u8(proto.TAG_KP_ONLY_BLOCKED, 1 if blocked_only else 0)
+        p += proto.tlv_u8(proto.TAG_KP_INCLUDE_STACK, 1 if include_stack else 0)
+        items = self._call(proto.OP_KPROBE_THREADS, bytes(p))
+        threads = []
+        for raw in proto.tlv_all(items, proto.TAG_ENTRY):
+            ei = proto.decode_tlv(raw)
+            threads.append({
+                "tid": f"0x{proto.tlv_get_u64(ei, proto.TAG_KP_TID):x}",
+                "pid": proto.tlv_get_i64(ei, proto.TAG_PID),
+                "name": proto.tlv_get_str(ei, proto.TAG_KP_NAME),
+                "prio": proto.tlv_get_u32(ei, proto.TAG_KP_PRIO),
+                "status": proto.tlv_get_u32(ei, proto.TAG_RAW_STATUS),
+                "cpu_id": proto.tlv_get_u64(ei, proto.TAG_KP_CPU_ID),
+                "cpu_ticks": proto.tlv_get_u64(ei, proto.TAG_KP_CPU_TICKS),
+                "cpu_permille": proto.tlv_get_u32(ei, proto.TAG_KP_CPU_PERMILLE),
+                "kern_permille": proto.tlv_get_u32(ei, proto.TAG_KP_KERN_PERMILLE),
+                "wakeup_left": proto.tlv_get_u64(ei, proto.TAG_KP_WAKEUP_LEFT),
+                "stack_size": proto.tlv_get_u64(ei, proto.TAG_KP_STACK_SIZE),
+                "stack_used": proto.tlv_get_u64(ei, proto.TAG_KP_STACK_USED),
+                "stack_free": proto.tlv_get_u64(ei, proto.TAG_KP_STACK_FREE),
+                "last_error": proto.tlv_get_u64(ei, proto.TAG_KP_LAST_ERROR),
+                "lock_cnt": proto.tlv_get_u64(ei, proto.TAG_KP_LOCK_CNT),
+                "safe_cnt": proto.tlv_get_u64(ei, proto.TAG_KP_SAFE_CNT),
+                "page_faults": proto.tlv_get_i64(ei, proto.TAG_KP_PAGE_FAULTS),
+            })
+        if top > 0:
+            threads = sorted(threads, key=lambda t: (t["cpu_permille"], t["cpu_ticks"]), reverse=True)[:top]
+        return {
+            "total": proto.tlv_get_u32(items, proto.TAG_KP_TOTAL),
+            "count": len(threads),
+            "threads": threads,
+        }
+
+    def kprobe_sym(self, name: str = "", addr: int | None = None) -> dict:
+        p = bytearray()
+        if addr is not None:
+            p += proto.tlv_u64(proto.TAG_KP_SYM_ADDR, addr)
+        elif name:
+            p += proto.tlv_str(proto.TAG_KP_NAME, name)
+        else:
+            raise ValueError("name or addr required")
+        items = self._call(proto.OP_KPROBE_SYM, bytes(p))
+        return {
+            "found": bool(proto.tlv_get_u8(items, proto.TAG_KP_FOUND)),
+            "name": proto.tlv_get_str(items, proto.TAG_KP_NAME),
+            "addr": f"0x{proto.tlv_get_u64(items, proto.TAG_KP_SYM_ADDR):x}",
+            "addr_int": proto.tlv_get_u64(items, proto.TAG_KP_SYM_ADDR),
+            "offset": proto.tlv_get_u64(items, proto.TAG_OFFSET),
+            "flag": proto.tlv_get_u32(items, proto.TAG_KP_SYM_FLAG),
+        }
+
+    def kprobe_log(self, since_seq: int = 0, max_bytes: int = 32768) -> dict:
+        p = proto.tlv_u64(proto.TAG_KP_SINCE_SEQ, since_seq) + proto.tlv_u32(proto.TAG_MAX_BYTES, max_bytes)
+        items = self._call(proto.OP_KPROBE_LOG, p)
+        data = proto.tlv_first(items, proto.TAG_DATA) or b""
+        return {
+            "total_bytes": proto.tlv_get_u64(items, proto.TAG_KP_TOTAL),
+            "since_seq": proto.tlv_get_u64(items, proto.TAG_KP_SINCE_SEQ),
+            "dropped": bool(proto.tlv_get_u8(items, proto.TAG_KP_DROPPED)),
+            "log_attached": bool(proto.tlv_get_u8(items, proto.TAG_KP_LOG_ATTACHED)),
+            "text": data.decode("utf-8", errors="replace"),
+        }
+
+    def kprobe_cpus(self) -> dict:
+        items = self._call(proto.OP_KPROBE_CPUS)
+        cpus = []
+        for raw in proto.tlv_all(items, proto.TAG_ENTRY):
+            ei = proto.decode_tlv(raw)
+            cpus.append({
+                "cpu_id": proto.tlv_get_u32(ei, proto.TAG_KP_CPU_ID),
+                "is_up": bool(proto.tlv_get_u8(ei, proto.TAG_KP_IS_UP)),
+                "is_idle": bool(proto.tlv_get_u8(ei, proto.TAG_KP_IS_IDLE)),
+                "bogomips": proto.tlv_get_u64(ei, proto.TAG_KP_BOGOMIPS),
+            })
+        return {"count": proto.tlv_get_u32(items, proto.TAG_COUNT), "cpus": cpus}

@@ -22,8 +22,7 @@
       "source": "./",
       "strict": false,
       "skills": [
-        "./skills/sylixos",
-        "./skills/sydb"
+        "./skills/sylixos"
       ]
     },
     {

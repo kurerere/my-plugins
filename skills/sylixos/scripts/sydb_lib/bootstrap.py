@@ -13,17 +13,48 @@ DEFAULT_PORT = 23987
 DEFAULT_REMOTE_DIR = "/tmp/.sydb"
 DEFAULT_REMOTE_BIN = f"{DEFAULT_REMOTE_DIR}/boardd"
 STATE_DIR = Path.home() / ".cache" / "sydb" / "boards"
+SUPPORTED_ARCHES = ("arm64", "x86_64")
 
 
-def repo_default_boardd() -> Path:
+def normalize_arch(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s in ("arm64", "aarch64"):
+        return "arm64"
+    if s in ("x86_64", "x86-64", "amd64", "x64"):
+        return "x86_64"
+    return ""
+
+
+def parse_cpuinfo_arch(text: str) -> str:
+    for line in (text or "").splitlines():
+        if "CPU Family" not in line or ":" not in line:
+            continue
+        val = line.split(":", 1)[1].strip().lower()
+        if "arm64" in val or "aarch64" in val:
+            return "arm64"
+        if "x86-64" in val or "x86_64" in val or "x64" in val:
+            return "x86_64"
+    return ""
+
+
+def repo_default_boardd(arch: str = "arm64") -> Path:
     env_bin = os.environ.get("SYDB_BOARDD_BIN", "")
     if env_bin:
         return Path(env_bin)
-    return Path(__file__).resolve().parents[2] / "bin" / "boardd-arm64"
+    norm = normalize_arch(arch) or "arm64"
+    return Path(__file__).resolve().parents[2] / "bin" / f"boardd-{norm}"
 
 
-def local_boardd_sha256(bin_path: Path | None = None) -> str:
-    p = bin_path or repo_default_boardd()
+def repo_default_kprobe(arch: str = "arm64") -> Path:
+    env_ko = os.environ.get("SYDB_KPROBE_KO", "")
+    if env_ko:
+        return Path(env_ko)
+    norm = normalize_arch(arch) or "arm64"
+    return Path(__file__).resolve().parents[2] / "bin" / f"board_probe-{norm}.ko"
+
+
+def local_boardd_sha256(bin_path: Path | None = None, arch: str = "arm64") -> str:
+    p = bin_path or repo_default_boardd(arch)
     if not p.is_file():
         return ""
     h = hashlib.sha256()
@@ -122,7 +153,8 @@ def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_pa
             ftp.close()
 
 
-def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeout: float = 8.0) -> None:
+def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeout: float = 8.0) -> list[str]:
+    outputs: list[str] = []
     sock = socket.create_connection((host, 23), timeout=timeout)
     try:
         def read_until(patterns: tuple[bytes, ...], wait: float) -> bytes:
@@ -161,9 +193,20 @@ def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeo
         read_until((b"#", b"$", b">"), 5.0)
         for cmd in commands:
             sock.sendall((cmd + "\r\n").encode("utf-8"))
-            read_until((b"#", b"$", b">"), 4.0)
+            out = read_until((b"#", b"$", b">"), 4.0)
+            outputs.append(out.decode("utf-8", errors="replace"))
     finally:
         sock.close()
+    return outputs
+
+
+def detect_board_arch(host: str, user: str, password: str) -> str:
+    outs = _telnet_exec(host, user, password, ["cat /proc/cpuinfo"])
+    text = outs[0] if outs else ""
+    arch = parse_cpuinfo_arch(text)
+    if not arch:
+        raise RuntimeError(f"failed to detect board arch from /proc/cpuinfo on {host}")
+    return arch
 
 
 def ensure_boardd(
@@ -175,14 +218,16 @@ def ensure_boardd(
     boardd_bin: Path | None = None,
     remote_bin: str = DEFAULT_REMOTE_BIN,
     force: bool = False,
+    arch: str = "",
 ) -> dict:
     user = user or os.environ.get("SYLIXOS_USER", "root")
     password = password or os.environ.get("SYLIXOS_PASSWORD", "root")
     saved = load_board_state(host)
     use_token = token or saved.get("token", "")
     use_port = port if port else saved.get("port", DEFAULT_PORT)
-    bin_path = boardd_bin or repo_default_boardd()
-    local_sha = local_boardd_sha256(bin_path)
+    req_arch = normalize_arch(arch or os.environ.get("SYDB_ARCH", "") or saved.get("arch", ""))
+    bin_path = boardd_bin or (repo_default_boardd(req_arch) if req_arch else None)
+    local_sha = local_boardd_sha256(bin_path) if bin_path is not None else ""
     need_upgrade = bool(
         not force
         and local_sha
@@ -213,7 +258,11 @@ def ensure_boardd(
         if info is not None:
             return {"host": host, "port": use_port, "token": use_token, "bootstrapped": False, "info": info}
 
-    if not bin_path.is_file():
+    use_arch = req_arch or (detect_board_arch(host, user, password) if boardd_bin is None else "arm64")
+    if boardd_bin is None:
+        bin_path = repo_default_boardd(use_arch)
+        local_sha = local_boardd_sha256(bin_path)
+    if bin_path is None or not bin_path.is_file():
         raise FileNotFoundError(f"boardd binary not found: {bin_path}")
 
     new_token = token or secrets.token_hex(16)
@@ -231,12 +280,22 @@ def ensure_boardd(
     if info is None:
         raise RuntimeError(f"boardd failed to become ready on {host}:{use_port}")
 
+    detected_arch = normalize_arch(info.get("arch", "")) or use_arch
     state = {
         "host": host,
         "port": use_port,
         "token": new_token,
+        "arch": detected_arch,
         "remote_bin": remote_bin,
         "bin_sha256": local_sha,
     }
     save_board_state(host, state)
-    return {"host": host, "port": use_port, "token": new_token, "bootstrapped": True, "upgraded": need_upgrade, "info": info}
+    return {
+        "host": host,
+        "port": use_port,
+        "token": new_token,
+        "arch": detected_arch,
+        "bootstrapped": True,
+        "upgraded": need_upgrade,
+        "info": info,
+    }

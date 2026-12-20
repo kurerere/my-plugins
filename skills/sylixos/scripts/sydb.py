@@ -52,6 +52,7 @@ def main() -> int:
     parser.add_argument("--board", default=os.environ.get("SYDB_BOARD", ""))
     parser.add_argument("--port", type=int, default=int(os.environ.get("SYDB_PORT", DEFAULT_PORT)))
     parser.add_argument("--token", default=os.environ.get("SYDB_TOKEN", ""))
+    parser.add_argument("--arch", default=os.environ.get("SYDB_ARCH", ""))
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -194,13 +195,34 @@ def main() -> int:
     p_ginsp.add_argument("--port", dest="gdb_port", type=int, default=23456)
     p_ginsp.add_argument("--break", dest="bp", default="")
     p_ginsp.add_argument("--eval", action="append", default=[])
-    p_ginsp.add_argument("--sysroot", default=DEFAULT_SYSROOT)
+    p_ginsp.add_argument("--sysroot", default="")
     p_gbt = gsub.add_parser("bt")
     p_gbt.add_argument("--elf", required=True)
     p_gbt.add_argument("--pid", type=int)
     p_gbt.add_argument("--exec", dest="remote_exec", default="")
     p_gbt.add_argument("--port", dest="gdb_port", type=int, default=23456)
-    p_gbt.add_argument("--sysroot", default=DEFAULT_SYSROOT)
+    p_gbt.add_argument("--sysroot", default="")
+
+    p_kp = sub.add_parser("kprobe")
+    ksub = p_kp.add_subparsers(dest="kp_cmd", required=True)
+    p_kload = ksub.add_parser("load")
+    p_kload.add_argument("--ko", default="")
+    p_kunload = ksub.add_parser("unload")
+    p_kunload.add_argument("--module", default="board_probe.ko")
+    ksub.add_parser("summary")
+    p_kthr = ksub.add_parser("threads")
+    p_kthr.add_argument("--pid", type=int, default=-1)
+    p_kthr.add_argument("--blocked", action="store_true")
+    p_kthr.add_argument("--no-stack", action="store_true")
+    p_kthr.add_argument("--top", type=int, default=0)
+    p_ksym = ksub.add_parser("sym")
+    p_ksym_grp = p_ksym.add_mutually_exclusive_group(required=True)
+    p_ksym_grp.add_argument("--name", default="")
+    p_ksym_grp.add_argument("--addr", default="")
+    p_klog = ksub.add_parser("log")
+    p_klog.add_argument("--since", type=int, default=0)
+    p_klog.add_argument("--max-bytes", type=int, default=32768)
+    ksub.add_parser("cpus")
 
     p_dm = sub.add_parser("daemon")
     dsub = p_dm.add_subparsers(dest="dm_cmd", required=True)
@@ -294,7 +316,7 @@ def main() -> int:
         return 2
 
     if args.cmd == "bootstrap":
-        res = ensure_boardd(args.board, args.port, args.token, force=args.force)
+        res = ensure_boardd(args.board, args.port, args.token, force=args.force, arch=args.arch)
         _emit(res, args.json)
         return 0
 
@@ -313,6 +335,7 @@ def main() -> int:
                     "host": args.board,
                     "port": args.port,
                     "token": args.token,
+                    "arch": args.arch,
                     "method": method,
                     "kwargs": rpc_kw,
                 },
@@ -327,7 +350,7 @@ def main() -> int:
                 data = dict(data)
                 data["data"] = base64.b64decode(data.pop("data_b64"))
             return data
-        with BoardClient(args.board, args.port, args.token) as cli:
+        with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
             return getattr(cli, method)(**kwargs)
 
     if args.cmd == "ping":
@@ -454,8 +477,42 @@ def main() -> int:
         if args.proc_cmd == "kill":
             _emit(call_board("proc_kill", pid=args.pid, sig=args.signal), args.json)
             return 0
+    if args.cmd == "kprobe":
+        if args.kp_cmd == "load":
+            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+                _emit(cli.kprobe_load(args.ko or None), args.json)
+                return 0
+        if args.kp_cmd == "unload":
+            _emit(call_board("kprobe_unload", module_name=args.module), args.json)
+            return 0
+        if args.kp_cmd == "summary":
+            _emit(call_board("kprobe_summary"), args.json)
+            return 0
+        if args.kp_cmd == "threads":
+            _emit(
+                call_board(
+                    "kprobe_threads",
+                    pid=args.pid,
+                    blocked_only=args.blocked,
+                    include_stack=not args.no_stack,
+                    top=args.top,
+                ),
+                args.json,
+            )
+            return 0
+        if args.kp_cmd == "sym":
+            addr_val = int(args.addr, 0) if args.addr else None
+            _emit(call_board("kprobe_sym", name=args.name, addr=addr_val), args.json)
+            return 0
+        if args.kp_cmd == "log":
+            res = call_board("kprobe_log", since_seq=args.since, max_bytes=args.max_bytes)
+            _emit(res if args.json else res["text"], args.json)
+            return 0
+        if args.kp_cmd == "cpus":
+            _emit(call_board("kprobe_cpus"), args.json)
+            return 0
 
-    with BoardClient(args.board, args.port, args.token) as cli:
+    with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
         if args.cmd == "put":
             mode = int(args.mode, 8) if args.mode else None
             _emit(cli.put_file(args.local, args.remote, mode, want_sha256=args.verify), args.json)

@@ -9,12 +9,27 @@ from pathlib import Path
 
 from .client import BoardClient
 
-DEFAULT_GDB = (
-    os.environ.get("SYDB_GDB")
-    or ("/usr/local/bin/aarch64-sylixos-elf-gdb" if Path("/usr/local/bin/aarch64-sylixos-elf-gdb").is_file() else "")
-    or (shutil.which("aarch64-sylixos-elf-gdb") or "aarch64-sylixos-elf-gdb")
-)
-DEFAULT_SYSROOT = os.environ.get("SYDB_SYSROOT") or "/home/wangjijie/workspace/.realevo/arch/ARM64_GENERIC/rootfs"
+def default_gdb_for_arch(arch: str = "arm64") -> str:
+    env_gdb = os.environ.get("SYDB_GDB", "")
+    if env_gdb:
+        return env_gdb
+    prefix = "x86_64-sylixos-elf-gdb" if arch == "x86_64" else "aarch64-sylixos-elf-gdb"
+    abs_path = Path(f"/usr/local/bin/{prefix}")
+    if abs_path.is_file():
+        return str(abs_path)
+    return shutil.which(prefix) or prefix
+
+
+def default_sysroot_for_arch(arch: str = "arm64") -> str:
+    env_sr = os.environ.get("SYDB_SYSROOT", "")
+    if env_sr:
+        return env_sr
+    sub = "X86_64" if arch == "x86_64" else "ARM64_GENERIC"
+    return f"/home/wangjijie/workspace/.realevo/arch/{sub}/rootfs"
+
+
+DEFAULT_GDB = default_gdb_for_arch("arm64")
+DEFAULT_SYSROOT = default_sysroot_for_arch("arm64")
 
 
 def parse_netstat_listen_ports(output: str) -> set[int]:
@@ -195,8 +210,8 @@ def gdb_inspect(
     port: int = 23456,
     breakpoint: str = "",
     expressions: list[str] | None = None,
-    gdb_path: str = DEFAULT_GDB,
-    sysroot: str = DEFAULT_SYSROOT,
+    gdb_path: str = "",
+    sysroot: str = "",
     timeout: float = 15.0,
 ) -> dict:
     elf = Path(local_elf)
@@ -205,6 +220,14 @@ def gdb_inspect(
     if pid is None and not remote_exec:
         raise ValueError("either pid or remote_exec is required")
 
+    target_arch = ""
+    try:
+        target_arch = client.ping().get("arch", "")
+    except Exception:
+        target_arch = ""
+    use_gdb = gdb_path or default_gdb_for_arch(target_arch or "arm64")
+    use_sysroot = sysroot or default_sysroot_for_arch(target_arch or "arm64")
+
     if pid is not None:
         dbg_cmd = f"debug --attach 0.0.0.0:{port} {pid}&"
     else:
@@ -212,14 +235,14 @@ def gdb_inspect(
         dbg_cmd = f"debug 0.0.0.0:{port} {remote_exec}" + (f" {arg_str}" if arg_str else "") + "&"
 
     client.shell_cmd(dbg_cmd, timeout_ms=400)
-    sess = GdbMiSession(gdb_path=gdb_path, sysroot=sysroot)
+    sess = GdbMiSession(gdb_path=use_gdb, sysroot=use_sysroot)
     try:
         if not wait_for_debug_listen(client, port, timeout=5.0):
             raise RuntimeError(f"debug server failed to listen on port {port}")
         sess.start()
         sess.cmd(f"-file-exec-and-symbols {elf}")
-        if sysroot and os.path.isdir(sysroot):
-            sess.cmd(f"-gdb-set sysroot {sysroot}")
+        if use_sysroot and os.path.isdir(use_sysroot):
+            sess.cmd(f"-gdb-set sysroot {use_sysroot}")
         sess.cmd("-gdb-set pagination off")
         sess.cmd("-gdb-set remotetimeout 5")
         st, lines = sess.cmd(f"-target-select remote {client.host}:{port}", timeout=timeout)

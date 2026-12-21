@@ -1,6 +1,6 @@
 ---
 name: sylixos-skill-audit
-description: 复盘近期 Antigravity 与 Claude Code 会话中的 SylixOS 板卡操作日志，定位 sylixos 技能文档与 sydb 工具的缺陷、回退原因与低效环节，在 agent_sydb 与 skills 源仓库实施优化并对优化前后做定量 A/B 对比测试；确认有明确提升且无回归后，同步至 sylixos 技能、推送 GitHub 并经 Magpie 更新。适用于定期巡检或复盘 sylixos/sydb 使用体验、执行优化前后 A/B 验证并发布；不用于日常板卡操作（走 sylixos 技能）或单次业务代码 bug 排查。
+description: 复盘近期会话中的 sylixos 技能与 sydb 使用日志，定位缺陷与低效环节，在源仓库优化并做 A/B 实测对比，确认提升后同步技能并经 Magpie 更新。不用于日常板卡操作。
 ---
 
 # SylixOS 技能复盘与 A/B 优化

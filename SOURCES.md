@@ -10,6 +10,7 @@
 - `dev-writing` 合并替代原 `tech-docs`（更早为 `evidence-first-docs`）、`repo-docs` 与 `doc-review`。写作分层、升级指南、决策记录生命周期、过程视角残留清理、对外发布核查与复盘结构参考了 `deepseek-harness`；协作定稿与无上下文盲读校验参考了 Anthropic `skills` / Claude Code 实践；`AGENTS.md` 地图式上下文、执行计划与调研综合参考了 OpenAI `skills` / Codex 工程实践；去 AI 味原则参考了 `pstack`。均已去掉上游仓库耦合，改写为通用按需加载技能。
 - `performance-optimization` 整理自外部性能优化指南，已移除上游平台元数据并按本仓库规范整理。
 - `acoinfo-create-issure` 整理自 ecs_bugs 工作区的 Bug issue 文档模板与提单约定。
+- `sylixos-skill-audit` 用于复盘近期 Antigravity 与 Claude Code 会话中 `sylixos`/`sydb` 的缺陷与低效环节，在优化前后执行定量 A/B 对比验证后同步更新 `sylixos` 技能。
 
 Matt、飞书、Impeccable、Archify、shadcn 等第三方原版继续从原来源安装，不重复发布。`rag-smart-qa` 来源为本地 Hermes（AcoPilot 内置）技能库，不在本仓库维护，已安装的全局版本保留。
 

@@ -23,7 +23,8 @@
       "source": "./",
       "strict": false,
       "skills": [
-        "./skills/sylixos"
+        "./skills/sylixos",
+        "./skills/sylixos-skill-audit"
       ]
     },
     {

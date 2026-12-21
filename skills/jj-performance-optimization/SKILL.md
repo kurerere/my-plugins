@@ -1,5 +1,5 @@
 ---
-name: performance-optimization
+name: jj-performance-optimization
 description: 显式调用时分析性能与延迟瓶颈、定义性能核心指标、设计优化方案或对慢路径做 benchmark 验证。
 disable-model-invocation: true
 ---

@@ -6,13 +6,16 @@
   "plugins": [
     {
       "name": "develop",
-      "description": "提交、需求完善、性能优化与问题提单",
+      "description": "提交、需求完善、性能优化、代码健康、竞品对标、产品体验审计与问题提单",
       "source": "./",
       "strict": false,
       "skills": [
         "./skills/commit",
         "./skills/refine-requirements",
-        "./skills/performance-optimization",
+        "./skills/jj-performance-optimization",
+        "./skills/jj-code-health",
+        "./skills/jj-competitor-parity",
+        "./skills/jj-product-excellence",
         "./skills/acoinfo-create-issure"
       ]
     },

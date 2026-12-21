@@ -24,9 +24,10 @@ python3 <SKILL_DIR>/scripts/sydb.py --board <IP> grep "error" /tmp/app.log -i -C
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> patch /tmp/cfg.ini --old "8080" --new "9090"
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> put --verify local.bin /tmp/remote.bin
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> sync ./dist /tmp/dist --delete
-python3 <SKILL_DIR>/scripts/sydb.py --board <IP> exec --cwd /tmp --timeout 5000 -- /tmp/app --version
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> exec --cwd /tmp --stack-size 2M --timeout 5000 -- /tmp/app --version
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shell "ts" --head 20
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kill <PID> --signal 30 --match app
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kill <PID> --pgroup
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> lease acquire --owner dev --ttl-ms 60000
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> snapshot --out ./snap --pid <PID> --log /tmp/app.log --with-kprobe
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> forward -L 18080:127.0.0.1:80
@@ -40,6 +41,8 @@ python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shutdown
 
 - **关键边界**：
   - `exec` 走 `posix_spawnp` 加非阻塞双管道，支持环境变量、工作目录、大流量读写和超时 `SIGKILL`，用于 `/bin/*` 与业务 ELF。`shell` 走 `API_TShellExecBgEx` 且串行加锁，仅用于 `ts`/`mems`/`dmesg`/`netstat` 等 ttinyShell 内建命令。
+  - 短命令用 `exec`（独立进程组，超时整组回收，支持 `--stack-size`）；长批处理或需实时看日志用 `proc spawn --log` + `read --follow --cursor` + `kill --pgroup`。
+  - 日常一次性状态查看直接用 `ps`/`net`/`shell`，平时不主动加载 `kprobe`（尤其在稳定性/崩溃/低内存压测时保持内核干净）；仅在查线程栈大小与水位/阻塞/锁计数（`threads`）、窗口 CPU/VMM/堆增量（`diff`）、崩溃地址反查符号（`sym`）或自动化 JSON 采集/无串口预装抓内核日志环（`summary`/`log`）时按需 `kprobe load`，用完即 `unload`。
   - 默认端口 `23987` 若被旧进程或孤儿进程占用，直接显式传 `--port <空闲端口>`。
   - **`board_probe.ko` 与临时资源生命周期**：`boardd` 支持 `--idle-timeout`（默认 `1800s`）空闲自退并自动卸载 `board_probe.ko`、清理托管工作区 `/tmp/sydb` 与 `/tmp/.sydb`；有效 `lease` 期内阻止空闲自退。任务结束仍建议主动执行 `shutdown`（仅保留现场时传 `--keep-files`）与 `daemon stop`。手动卸载 `kprobe` 前确保无打开 `/dev/board_probe` 的操作。
   - **SylixOS 信号差异**：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），勿按 Linux 编号传 `10`/`12`。

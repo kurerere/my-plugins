@@ -16,10 +16,11 @@ from sydb_lib.bootstrap import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_PORT,
     ensure_boardd,
+    load_board_state,
     reboot_and_wait,
     resolve_workspace_path,
 )
-from sydb_lib.client import BoardClient
+from sydb_lib.client import BoardClient, parse_size_bytes
 from sydb_lib.daemon import daemon_call, daemon_running, serve_forever
 from sydb_lib.forward import LocalForwarder, RemoteForwarder
 from sydb_lib.gdb_mi import gdb_inspect
@@ -143,6 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
     )
     p_kill.add_argument("--match", default="")
+    p_kill.add_argument("--pgroup", action="store_true")
 
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("--out", required=True)
@@ -254,6 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--head", type=int, default=0)
     p_exec.add_argument("--tail", type=int, default=0)
     p_exec.add_argument("--max-bytes", type=int, default=262144)
+    p_exec.add_argument("--stack-size", default="")
     p_exec.add_argument("argv", nargs=argparse.REMAINDER)
 
     p_sh = sub.add_parser("shell")
@@ -271,6 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pspawn.add_argument("--cwd", default="")
     p_pspawn.add_argument("--env", action="append", default=[])
     p_pspawn.add_argument("--log", default="")
+    p_pspawn.add_argument("--stack-size", default="")
     p_pspawn.add_argument("argv", nargs=argparse.REMAINDER)
     p_pstat = psub.add_parser("status")
     p_pstat.add_argument("--pid", type=int)
@@ -283,6 +287,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
     )
     p_pkill.add_argument("--match", default="")
+    p_pkill.add_argument("--pgroup", action="store_true")
 
     p_ser = sub.add_parser("serial")
     ssub = p_ser.add_subparsers(dest="ser_cmd", required=True)
@@ -566,6 +571,15 @@ def _dispatch(args) -> int:
             return getattr(cli, method)(**kwargs)
 
     class _ObsProxy:
+        @property
+        def token(self) -> str:
+            if args.token:
+                return args.token
+            saved = load_board_state(args.board)
+            if saved.get("port", DEFAULT_PORT) == args.port:
+                return str(saved.get("token", "") or "")
+            return ""
+
         def list_dir(self, path: str, max_depth: int = 1, glob: str = ""):
             return call_board("list_dir", path=path, max_depth=max_depth, glob=glob)
 
@@ -625,7 +639,10 @@ def _dispatch(args) -> int:
                 _emit(net_table(cli, listen_only=args.listen, port=args.net_port), args.json)
         return 0
     if args.cmd == "kill":
-        _emit(call_board("proc_kill", pid=args.pid, sig=args.signal, match=args.match), args.json)
+        kill_kw: dict = {"pid": args.pid, "sig": args.signal, "match": args.match}
+        if args.pgroup:
+            kill_kw["pgroup"] = True
+        _emit(call_board("proc_kill", **kill_kw), args.json)
         return 0
     if args.cmd == "tmp":
         if args.tmp_cmd == "create":
@@ -747,19 +764,22 @@ def _dispatch(args) -> int:
         if argv and args.workspace:
             argv[0] = rpath(argv[0])
         cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
-        res = call_board(
-            "exec_cmd",
-            argv=argv,
-            cwd=cwd,
-            env=args.env,
-            stdin_data=b"",
-            timeout_ms=args.timeout,
-            grep=args.grep,
-            ignore_case=args.ignore_case,
-            head_lines=args.head,
-            tail_lines=args.tail,
-            max_bytes=args.max_bytes,
-        )
+        exec_kw: dict = {
+            "argv": argv,
+            "cwd": cwd,
+            "env": args.env,
+            "stdin_data": b"",
+            "timeout_ms": args.timeout,
+            "grep": args.grep,
+            "ignore_case": args.ignore_case,
+            "head_lines": args.head,
+            "tail_lines": args.tail,
+            "max_bytes": args.max_bytes,
+        }
+        exec_stack = parse_size_bytes(args.stack_size)
+        if exec_stack > 0:
+            exec_kw["stack_size"] = exec_stack
+        res = call_board("exec_cmd", **exec_kw)
         if args.json:
             _emit(res, True)
         else:
@@ -796,13 +816,25 @@ def _dispatch(args) -> int:
                 argv[0] = rpath(argv[0])
             cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
             log_path = rpath(args.log) if args.log else ""
-            _emit(call_board("proc_spawn", argv=argv, cwd=cwd, env=args.env, log_path=log_path), args.json)
+            spawn_kw: dict = {
+                "argv": argv,
+                "cwd": cwd,
+                "env": args.env,
+                "log_path": log_path,
+            }
+            spawn_stack = parse_size_bytes(args.stack_size)
+            if spawn_stack > 0:
+                spawn_kw["stack_size"] = spawn_stack
+            _emit(call_board("proc_spawn", **spawn_kw), args.json)
             return 0
         if args.proc_cmd == "status":
             _emit(call_board("proc_status", pid=args.pid), args.json)
             return 0
         if args.proc_cmd == "kill":
-            _emit(call_board("proc_kill", pid=args.pid, sig=args.signal, match=args.match), args.json)
+            pkill_kw: dict = {"pid": args.pid, "sig": args.signal, "match": args.match}
+            if args.pgroup:
+                pkill_kw["pgroup"] = True
+            _emit(call_board("proc_kill", **pkill_kw), args.json)
             return 0
     if args.cmd == "kprobe":
         if args.kp_cmd == "load":

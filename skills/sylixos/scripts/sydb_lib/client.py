@@ -1,5 +1,6 @@
 import errno
 import os
+import re
 import socket
 import struct
 import zlib
@@ -21,7 +22,42 @@ _CAP_TABLE = (
     (proto.CAP_LEASE, "lease"),
     (proto.CAP_READ_MANY, "read_many"),
     (proto.CAP_FORWARD, "forward"),
+    (proto.CAP_PROC_CTRL, "proc_ctrl"),
 )
+
+_SIZE_RE = re.compile(r"^(\d+)\s*(b|k|kb|kib|m|mb|mib)?$", re.IGNORECASE)
+_SIZE_MULT = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "m": 1024 * 1024,
+    "mb": 1024 * 1024,
+    "mib": 1024 * 1024,
+}
+
+
+def parse_size_bytes(val: int | str | None) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        raise ValueError(f"invalid size value: {val!r}")
+    if isinstance(val, int):
+        if val < 0:
+            raise ValueError(f"size must be non-negative: {val}")
+        return val
+    if not isinstance(val, str):
+        raise ValueError(f"invalid size value: {val!r}")
+    s = val.strip()
+    if not s:
+        return 0
+    m = _SIZE_RE.fullmatch(s)
+    if not m:
+        raise ValueError(f"invalid size string: {val!r}")
+    num = int(m.group(1))
+    unit = (m.group(2) or "").lower()
+    return num * _SIZE_MULT[unit]
 
 
 def caps_names(caps: int) -> list[str]:
@@ -656,9 +692,13 @@ class BoardClient:
         head_lines: int = 0,
         tail_lines: int = 0,
         max_bytes: int = 262144,
+        stack_size: int | str = 0,
     ) -> dict:
         if not argv:
             raise ValueError("empty command")
+        stk = parse_size_bytes(stack_size)
+        if stk > 0xFFFFFFFF:
+            raise ValueError(f"stack_size out of range: {stack_size!r}")
         p = bytearray()
         p += proto.tlv_str(proto.TAG_PATH, argv[0])
         for a in argv:
@@ -670,6 +710,8 @@ class BoardClient:
         if stdin_data:
             p += proto.tlv_raw(proto.TAG_STDIN, stdin_data)
         p += proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
+        if stk > 0:
+            p += proto.tlv_u32(proto.TAG_STACK_SIZE, stk)
         self._add_filter(p, grep, ignore_case, head_lines, tail_lines, max_bytes)
         items = self._call(proto.OP_EXEC, bytes(p), timeout=max(self.timeout, timeout_ms / 1000.0 + 10.0))
         return {
@@ -715,7 +757,11 @@ class BoardClient:
         cwd: str = "",
         env: list[str] | None = None,
         log_path: str = "",
+        stack_size: int | str = 0,
     ) -> dict:
+        stk = parse_size_bytes(stack_size)
+        if stk > 0xFFFFFFFF:
+            raise ValueError(f"stack_size out of range: {stack_size!r}")
         p = bytearray()
         p += proto.tlv_str(proto.TAG_PATH, argv[0])
         for a in argv:
@@ -726,6 +772,8 @@ class BoardClient:
             p += proto.tlv_str(proto.TAG_CWD, cwd)
         if log_path:
             p += proto.tlv_str(proto.TAG_LOG_PATH, log_path)
+        if stk > 0:
+            p += proto.tlv_u32(proto.TAG_STACK_SIZE, stk)
         items = self._call(proto.OP_PROC_SPAWN, bytes(p))
         return {"pid": proto.tlv_get_u32(items, proto.TAG_PID)}
 
@@ -744,10 +792,12 @@ class BoardClient:
             })
         return out
 
-    def proc_kill(self, pid: int, sig: int = 15, match: str = "") -> dict:
+    def proc_kill(self, pid: int, sig: int = 15, match: str = "", pgroup: bool = False) -> dict:
         p = bytearray(proto.tlv_u32(proto.TAG_PID, pid) + proto.tlv_i32(proto.TAG_SIGNAL, sig))
         if match:
             p += proto.tlv_str(proto.TAG_MATCH, match)
+        if pgroup:
+            p += proto.tlv_u8(proto.TAG_KILL_PGROUP, 1)
         items = self._call(proto.OP_PROC_KILL, bytes(p))
         res = {
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
@@ -755,6 +805,9 @@ class BoardClient:
         }
         if proto.tlv_first(items, proto.TAG_CMD) is not None:
             res["cmd"] = proto.tlv_get_str(items, proto.TAG_CMD)
+        if pgroup:
+            res["pgroup"] = True
+            res["killed_count"] = proto.tlv_get_u32(items, proto.TAG_COUNT, 1)
         return res
 
     def kprobe_load(self, local_ko: str | Path | None = None, remote_ko: str = "/tmp/.sydb/board_probe.ko") -> dict:

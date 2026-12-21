@@ -365,29 +365,30 @@ def _list_proc_pids(client) -> list[int]:
     return sorted(set(pids))
 
 
-def _proc_pid_record(pid: int, files: dict[str, dict], include_details: bool = False) -> dict:
+def _proc_pid_record(pid: int, files: dict[str, dict], include_details: bool = False, secret_token: str = "") -> dict:
     cmd_item = files.get(f"/proc/{pid}/cmdline", {})
     st_item = files.get(f"/proc/{pid}/state", {})
-    fd_item = files.get(f"/proc/{pid}/filedesc", {})
-    mod_item = files.get(f"/proc/{pid}/modules", {})
-    cmdline = parse_proc_cmdline(cmd_item.get("text", ""))
+    cmdline = _redact_text(parse_proc_cmdline(cmd_item.get("text", "")), secret_token=secret_token)
     state = parse_proc_state(st_item.get("text", ""))
-    fds = parse_proc_filedesc(fd_item.get("text", ""))
-    modules = parse_proc_modules(mod_item.get("text", ""))
     rec: dict = {
         "pid": pid,
         "cmdline": cmdline,
         "state": state,
-        "fd_count": len(fds),
-        "module_count": len(modules),
     }
     if include_details:
+        fd_item = files.get(f"/proc/{pid}/filedesc", {})
+        mod_item = files.get(f"/proc/{pid}/modules", {})
+        fds = parse_proc_filedesc(fd_item.get("text", ""))
+        modules = parse_proc_modules(mod_item.get("text", ""))
+        rec["fd_count"] = len(fds)
+        rec["module_count"] = len(modules)
         rec["filedesc"] = fds
         rec["modules"] = modules
     return rec
 
 
 def sys_ps(client, pid: int | None = None, grep: str = "") -> dict:
+    secret_token = str(getattr(client, "token", "") or "")
     if pid is not None:
         pids = [int(pid)]
     else:
@@ -407,7 +408,7 @@ def sys_ps(client, pid: int | None = None, grep: str = "") -> dict:
         st_ok = files.get(f"/proc/{p}/state", {}).get("ok", False)
         if not cmd_ok and not st_ok:
             continue
-        rec = _proc_pid_record(p, files, include_details=(pid is not None))
+        rec = _proc_pid_record(p, files, include_details=(pid is not None), secret_token=secret_token)
         if needle:
             hay = (rec["cmdline"] + " " + json.dumps(rec["state"], ensure_ascii=False)).lower()
             if needle not in hay:
@@ -420,6 +421,7 @@ def sys_ps(client, pid: int | None = None, grep: str = "") -> dict:
 
 
 def sys_lsof(client, substr: str) -> dict:
+    secret_token = str(getattr(client, "token", "") or "")
     pids = _list_proc_pids(client)
     paths: list[str] = []
     for p in pids:
@@ -430,7 +432,10 @@ def sys_lsof(client, substr: str) -> dict:
     needle = substr.lower()
     matches: list[dict] = []
     for p in pids:
-        cmdline = parse_proc_cmdline(files.get(f"/proc/{p}/cmdline", {}).get("text", ""))
+        cmdline = _redact_text(
+            parse_proc_cmdline(files.get(f"/proc/{p}/cmdline", {}).get("text", "")),
+            secret_token=secret_token,
+        )
         fd_text = files.get(f"/proc/{p}/filedesc", {}).get("text", "")
         mod_text = files.get(f"/proc/{p}/modules", {}).get("text", "")
         for fd in parse_proc_filedesc(fd_text):
@@ -585,7 +590,7 @@ def collect_snapshot(
                 f"/proc/{target_pid}/mem",
             ]
             files = _read_paths(client, paths, max_bytes=DEFAULT_PROC_MAX_BYTES)
-            rec = _proc_pid_record(target_pid, files, include_details=True)
+            rec = _proc_pid_record(target_pid, files, include_details=True, secret_token=secret_token)
             rec["mem"] = parse_proc_mem(files.get(f"/proc/{target_pid}/mem", {}).get("text", ""))
             rec["raw"] = {
                 Path(k).name: {

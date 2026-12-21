@@ -9,7 +9,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 ## 子命令一览
 
 ### 生命周期与工作区
-- `ping`：返回 `version`、`arch`、`pid`、`caps`、`caps_names`（含 `kprobe`/`kill_match`/`lease`/`read_many`/`forward`）。
+- `ping`：返回 `version`、`arch`、`pid`、`caps`、`caps_names`（含 `kprobe`/`kill_match`/`lease`/`read_many`/`forward`/`proc_ctrl`）。
 - `bootstrap [--force] [--idle-timeout 1800]`：按目标架构检查或强制重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`；本地二进制 SHA-256 变化时自动停旧升级。`--idle-timeout` 设置空闲自退秒数（`0` 关闭）。
 - `shutdown [--keep-files]`：有界等待进行中请求与关闭所有转发后退出；默认自动卸载 `board_probe.ko`、删除受管 `/tmp/sydb/*` 与 `/tmp/.sydb`，传 `--keep-files` 仅停进程。收尾直接执行 `shutdown`，切勿提前手动 `rm -r /tmp/.sydb`。
 - `reboot [--wait-ready 60] [--power-cmd CMD] [--idle-timeout 1800]`：直连执行重启（传 `--power-cmd` 走外部复位命令；否则 boardd 可达时发 `sync`+`reboot`，不可达时走 Telnet），等待旧端口断开并确认 `new_pid != old_pid` 后刷新本地 state。
@@ -28,8 +28,8 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `rm <path...> [-r]`、`mkdir <path...> [--mode 0755]`（默认递归创建父目录，等价 `mkdir -p`，支持一次传入多个路径）、`mv <src> <dst>`、`chmod <oct_mode> <path>`。
 
 ### 观测与取证
-- `ps [--pid N] [--grep STR]`：批量读取 `/proc/<pid>/*`（优先 `OP_READ_MANY`），自动过滤 `/proc/self`。
-- `lsof <substr>`：按子串检索各进程 `filedesc` 与 `modules`。
+- `ps [--pid N] [--grep STR]`：批量读取 `/proc/<pid>/*`（优先 `OP_READ_MANY`），自动过滤 `/proc/self` 并脱敏 `cmdline` 中的 `--token`。列表模式省略 `fd_count`/`module_count`，仅 `--pid` 详情模式返回。
+- `lsof <substr>`：按子串检索各进程 `filedesc` 与 `modules`，自动脱敏 `cmdline` 中的 `--token`。
 - `net [--listen] [--port N]`：结构化解析 `netstat -a`（兼容 `--TCP--:` 空/`*` `KA` 列与 `--UDP--:` `LOCAL6`）。
 - `snapshot --out <dir> [--pid N ...] [--log /path ...] [--with-kprobe]`：直连导出 `manifest.json`（含各子项 `ok`/`error`/字节上限）、`ps.json`、`net.json`、可选进程详情与日志 tail；自动脱敏 token/password 等敏感键与 cmdline 中的 `--token` 值。
 
@@ -44,11 +44,11 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `forward add <-L|-R> <spec>` / `forward ls` / `forward rm <id>`：交由 `hostd` 托管后台转发，`daemon stop` 时统一关闭。
 
 ### 进程与 Shell
-- `exec [--cwd DIR] [--env K=V]... [--timeout 30000] [--grep PAT] [-i] [--head N] [--tail N] [--max-bytes 262144] -- <argv...>`
+- `exec [--cwd DIR] [--env K=V]... [--stack-size SIZE] [--timeout 30000] [--grep PAT] [-i] [--head N] [--tail N] [--max-bytes 262144] -- <argv...>`：独立进程组运行，超时自动清理整组子孙进程。`--stack-size` 指定栈大小（如 `2M`/`8M`），未指定时默认取 `max(当前 shstack, 256 KiB)`，不再受 `boardd` 线程 128 KiB 限制。长批处理或需中途实时看输出改用 `proc spawn --log` + `read --follow --cursor`。
 - `shell <cmd> [--timeout 5000] [--grep PAT] [-i] [--head N] [--tail N] [--max-bytes 262144]`：超时上限 `300000 ms`，客户端 socket 超时随 `--timeout` 自动延长。
-- `proc spawn [--cwd DIR] [--env K=V]... [--log PATH] -- <argv...>`：指定 `--log` 时自动创建父目录。
+- `proc spawn [--cwd DIR] [--env K=V]... [--stack-size SIZE] [--log PATH] -- <argv...>`：指定 `--log` 时自动创建父目录，`--stack-size` 规则同 `exec`。
 - `proc status [--pid N]`：不传 `--pid` 返回全部受管进程列表，含已自然退出进程的 `exit_code`。
-- `kill <pid> [--signal 15] [--match STR]`（及 `proc kill`）：杀进程优先用此命令，避免混用 Linux `kill -9` 与 SylixOS `ttinyShell` `kill -n <sig>`。传 `--match` 时校验 `/proc/<pid>/cmdline` 子串匹配后才发送信号并返回匹配到的 `cmd`；拒绝杀 `boardd` 自身。SylixOS 信号号：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），仅放行 `0, SIGHUP(1), SIGINT(2), SIGKILL(9), SIGTERM(15), SIGUSR1(30), SIGUSR2(31)`。
+- `kill <pid> [--signal 15] [--match STR] [--pgroup]`（及 `proc kill`）：杀进程优先用此命令，避免混用 Linux `kill -9` 与 SylixOS `ttinyShell` `kill -n <sig>`。传 `--match` 时校验 `/proc/<pid>/cmdline` 子串匹配后才发送信号并返回匹配到的 `cmd`；传 `--pgroup` 时按进程组发信号并拒绝命中 `boardd` 所在进程组；拒绝杀 `boardd` 自身。SylixOS 信号号：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），仅放行 `0, SIGHUP(1), SIGINT(2), SIGKILL(9), SIGTERM(15), SIGUSR1(30), SIGUSR2(31)`。
 
 ### 串口代理
 - `serial attach <host:port>`：在 `hostd` 中建立常驻 Telnet 串口监听与 256 KiB 环形缓冲，断线自动重连并重置 IAC 状态机。
@@ -63,6 +63,9 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `--all-threads` 逐线程执行 `-thread-select` + `flushregs` + `-stack-list-frames`（规避 SylixOS debug stub 寄存器缓存导致错栈），单线程失败降级记录 `error`。
 
 ### 内核探针（`board_probe-{arm64,x86_64}.ko`）
+
+平时按需加载，不替代日常 `shell "free"`/`ps`/`aborts`；稳定性、崩溃或极低内存压测时保持内核干净。仅在 `shell` 无法覆盖的 4 类场景执行 `kprobe load`（用完即 `unload`）：(1) 查线程 `stack_size`/栈水位、阻塞状态与内核锁/安全计数（`kprobe threads`）；(2) 查时间窗口内 CPU 热点、缺页/VMM 异常与堆增长增量（`kprobe diff`）；(3) 崩溃/卡死地址反查内核符号（`kprobe sym`）；(4) 高频 JSON 自动化监控，或无串口时复现前预装采集内核日志环（`kprobe summary`/`log`，`kprobe log` 仅捕获加载后产生的日志，无法回溯加载前历史）。
+
 - `kprobe load [--ko PATH]`：幂等检查 `ping()["caps"] & 1`，未加载时上传匹配的 `board_probe-{arm64,x86_64}.ko` 并 `insmod` 到 `/tmp/.sydb/board_probe.ko`（静态 `.bss` 缓冲，零堆分配）。
 - `kprobe unload [--module board_probe.ko]`：幂等卸载并复检 `/dev/board_probe` 已注销；用毕务必卸载（`shutdown` 默认也会自动卸载）。
 - `kprobe summary`：内核版本、CPU 核数、线程数、uptime/tick 频率、内核/系统堆与 VMM 统计（合并 `kersys` 堆配置下 `sheap.total` 为 `0` 属正常）。

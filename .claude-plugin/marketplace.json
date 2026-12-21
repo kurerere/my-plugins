@@ -6,12 +6,11 @@
   "plugins": [
     {
       "name": "develop",
-      "description": "提交、需求完善、写作、性能优化与问题提单",
+      "description": "提交、需求完善、性能优化与问题提单",
       "source": "./",
       "strict": false,
       "skills": [
         "./skills/commit",
-        "./skills/dev-writing",
         "./skills/refine-requirements",
         "./skills/performance-optimization",
         "./skills/acoinfo-create-issure"

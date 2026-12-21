@@ -7,7 +7,9 @@ import threading
 import time
 from pathlib import Path
 
+from .bootstrap import DEFAULT_PORT, load_board_state
 from .client import BoardClient
+from .forward import LocalForwarder, RemoteForwarder
 from .protocol import SydbError
 from .serial_proxy import SerialHub
 
@@ -18,9 +20,11 @@ PID_PATH = DAEMON_DIR / "hostd.pid"
 _BOARD_METHODS = {
     "ping",
     "shutdown",
+    "lease",
     "stat",
     "list_dir",
     "read_file",
+    "read_many",
     "grep",
     "write_file",
     "patch_file",
@@ -28,6 +32,9 @@ _BOARD_METHODS = {
     "mkdir",
     "mv",
     "chmod",
+    "ws_create",
+    "ws_list",
+    "ws_rm",
     "exec_cmd",
     "shell_cmd",
     "proc_spawn",
@@ -42,11 +49,30 @@ _BOARD_METHODS = {
 }
 
 
+_IDEMPOTENT_METHODS = frozenset({
+    "ping",
+    "stat",
+    "list_dir",
+    "read_file",
+    "read_many",
+    "grep",
+    "proc_status",
+    "ws_list",
+    "kprobe_summary",
+    "kprobe_threads",
+    "kprobe_sym",
+    "kprobe_log",
+    "kprobe_cpus",
+})
+
+
 class _State:
     def __init__(self):
         self.mu = threading.Lock()
         self.clients: dict[tuple[str, int], tuple[threading.Lock, BoardClient]] = {}
         self.serials: dict[str, SerialHub] = {}
+        self.forwards: dict[str, LocalForwarder | RemoteForwarder] = {}
+        self.fwd_seq = 0
         self.last_active = time.monotonic()
         self.stop_event = threading.Event()
 
@@ -81,6 +107,16 @@ def _encode_result(method: str, res):
         out = dict(res)
         out["data_b64"] = base64.b64encode(bytes(out.pop("data"))).decode("ascii")
         return out
+    if method == "read_many" and isinstance(res, list):
+        encoded = []
+        for ent in res:
+            if isinstance(ent, dict) and isinstance(ent.get("data"), (bytes, bytearray)):
+                item = dict(ent)
+                item["data_b64"] = base64.b64encode(bytes(item.pop("data"))).decode("ascii")
+                encoded.append(item)
+            else:
+                encoded.append(ent)
+        return encoded
     return res
 
 
@@ -94,12 +130,15 @@ def _handle_board_call(state: _State, req: dict) -> dict:
         return {"ok": False, "error": f"unsupported method: {method}"}
     kwargs = _decode_b64_fields(method, req.get("kwargs") or {})
     lock, cli = _get_client_entry(state, host, port, token, arch)
+    retryable = method in _IDEMPOTENT_METHODS
     with lock:
         last_exc: Exception | None = None
         for attempt in range(2):
+            sent = False
             try:
                 if cli.sock is None:
                     cli.connect(auto_bootstrap=True)
+                sent = True
                 res = getattr(cli, method)(**kwargs)
                 if method == "shutdown":
                     with state.mu:
@@ -110,8 +149,9 @@ def _handle_board_call(state: _State, req: dict) -> dict:
             except (OSError, ConnectionError, ValueError) as exc:
                 last_exc = exc
                 cli.close()
-                if attempt == 0:
+                if attempt == 0 and (not sent or retryable):
                     continue
+                break
         return {"ok": False, "error": str(last_exc)}
 
 
@@ -123,11 +163,49 @@ def _handle_rpc(state: _State, req: dict) -> dict:
         with state.mu:
             boards = [f"{h}:{p}" for (h, p) in state.clients.keys()]
             serials = {k: v.status() for k, v in state.serials.items()}
-        return {"ok": True, "pid": os.getpid(), "boards": boards, "serials": serials}
+            forwards = {k: v.status() for k, v in state.forwards.items()}
+        return {"ok": True, "pid": os.getpid(), "boards": boards, "serials": serials, "forwards": forwards}
 
     if action == "stop":
         state.stop_event.set()
         return {"ok": True}
+
+    if action == "forward_add":
+        host = req["host"]
+        port = int(req.get("port", DEFAULT_PORT))
+        token = req.get("token", "")
+        if not token:
+            saved = load_board_state(host)
+            if saved.get("port", DEFAULT_PORT) == port:
+                token = saved.get("token", "")
+        mode = req.get("mode", "")
+        spec = req.get("spec", "")
+        if mode == "local":
+            fwd: LocalForwarder | RemoteForwarder = LocalForwarder(host, port, spec, token=token)
+        elif mode == "remote":
+            fwd = RemoteForwarder(host, port, spec, token=token)
+        else:
+            return {"ok": False, "error": f"invalid forward mode: {mode}"}
+        fwd.start()
+        with state.mu:
+            state.fwd_seq += 1
+            fid = f"fwd-{state.fwd_seq}"
+            state.forwards[fid] = fwd
+        return {"ok": True, "data": {"id": fid, **fwd.status()}}
+
+    if action == "forward_ls":
+        with state.mu:
+            items = [{"id": fid, **fwd.status()} for fid, fwd in state.forwards.items()]
+        return {"ok": True, "data": items}
+
+    if action == "forward_rm":
+        fid = req.get("id", "")
+        with state.mu:
+            fwd = state.forwards.pop(fid, None)
+        if fwd is None:
+            return {"ok": False, "error": f"forward not found: {fid}"}
+        fwd.stop()
+        return {"ok": True, "data": {"removed": True, "id": fid}}
 
     if action == "serial_attach":
         target = req["target"]
@@ -229,10 +307,18 @@ def serve_forever(idle_seconds: int = 3600) -> None:
                 break
     finally:
         with state.mu:
-            for hub in state.serials.values():
-                hub.stop()
-            for _, cli in state.clients.values():
-                cli.close()
+            fwds = list(state.forwards.values())
+            state.forwards.clear()
+            hubs = list(state.serials.values())
+            state.serials.clear()
+            clis = [cli for _, cli in state.clients.values()]
+            state.clients.clear()
+        for fwd in fwds:
+            fwd.stop()
+        for hub in hubs:
+            hub.stop()
+        for cli in clis:
+            cli.close()
         srv.server_close()
         if SOCK_PATH.exists():
             SOCK_PATH.unlink()

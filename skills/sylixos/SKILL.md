@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。覆盖板卡操作（arm64 与 x86-64 优先 sydb：自动匹配双架构 boardd、文件读写与精准 patch、板端 grep、校验传输、目录增量同步、ELF/ttinyShell 执行、串口代理、GDB/MI 与只读内核探针 kprobe；kprobe 经 insmod 安装，用完务必卸载；Telnet 与 FTP 脚本作为其余架构或受限场景备用）、AcoHub 与离线手册检索、C/C++ 项目创建与移植、RealEvo-Stream CLI（rl-project/rl-build/rl-package）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索安装、打包发布。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。覆盖板卡操作（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、AcoHub 与离线手册检索、C/C++ 项目创建与移植、RealEvo-Stream CLI（rl-project/rl-build/rl-package）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索安装、打包发布。
 ---
 
 # SylixOS

@@ -1,3 +1,4 @@
+import errno
 import os
 import socket
 import struct
@@ -13,6 +14,18 @@ from .bootstrap import (
     local_boardd_sha256,
     repo_default_kprobe,
 )
+
+_CAP_TABLE = (
+    (proto.CAP_KPROBE, "kprobe"),
+    (proto.CAP_KILL_MATCH, "kill_match"),
+    (proto.CAP_LEASE, "lease"),
+    (proto.CAP_READ_MANY, "read_many"),
+    (proto.CAP_FORWARD, "forward"),
+)
+
+
+def caps_names(caps: int) -> list[str]:
+    return [name for bit, name in _CAP_TABLE if caps & bit]
 
 
 class BoardClient:
@@ -99,23 +112,104 @@ class BoardClient:
         if flags & proto.FLAG_ERROR:
             code = proto.tlv_get_i32(items, proto.TAG_STATUS, -1)
             msg = proto.tlv_get_str(items, proto.TAG_ERRMSG, f"op 0x{rop:02x} failed")
+            if rop == proto.OP_LEASE and code == errno.EBUSY and proto.tlv_get_u8(items, proto.TAG_LEASE_ACTIVE):
+                holder = proto.tlv_get_str(items, proto.TAG_LEASE_OWNER)
+                lid = proto.tlv_get_str(items, proto.TAG_LEASE_ID)
+                rem_ms = proto.tlv_get_u64(items, proto.TAG_LEASE_EXPIRES_MS)
+                note = proto.tlv_get_str(items, proto.TAG_LEASE_NOTE)
+                details = [f"owner={holder}", f"lease_id={lid}", f"expires_ms={rem_ms}"]
+                if note:
+                    details.append(f"note={note}")
+                msg = f"{msg} ({', '.join(details)})"
             raise proto.SydbError(code, msg)
         return items
 
     def ping(self) -> dict:
         items = self._call(proto.OP_PING)
+        caps = proto.tlv_get_u32(items, proto.TAG_CAPS)
         return {
             "version": proto.tlv_get_u32(items, proto.TAG_VERSION),
             "arch": proto.tlv_get_str(items, proto.TAG_ARCH),
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
-            "caps": proto.tlv_get_u32(items, proto.TAG_CAPS),
+            "caps": caps,
+            "caps_names": caps_names(caps),
         }
 
-    def shutdown(self) -> dict:
-        self._call(proto.OP_SHUTDOWN)
+    def lease(
+        self,
+        action: str,
+        owner: str = "",
+        lease_id: str = "",
+        note: str = "",
+        ttl_ms: int = 60000,
+    ) -> dict:
+        p = bytearray()
+        p += proto.tlv_str(proto.TAG_LEASE_ACTION, action)
+        if owner:
+            p += proto.tlv_str(proto.TAG_LEASE_OWNER, owner)
+        if lease_id:
+            p += proto.tlv_str(proto.TAG_LEASE_ID, lease_id)
+        if note:
+            p += proto.tlv_str(proto.TAG_LEASE_NOTE, note)
+        if ttl_ms > 0:
+            p += proto.tlv_u32(proto.TAG_LEASE_TTL_MS, ttl_ms)
+        items = self._call(proto.OP_LEASE, bytes(p))
+        return {
+            "active": bool(proto.tlv_get_u8(items, proto.TAG_LEASE_ACTIVE)),
+            "lease_id": proto.tlv_get_str(items, proto.TAG_LEASE_ID),
+            "owner": proto.tlv_get_str(items, proto.TAG_LEASE_OWNER),
+            "note": proto.tlv_get_str(items, proto.TAG_LEASE_NOTE),
+            "ttl_ms": proto.tlv_get_u32(items, proto.TAG_LEASE_TTL_MS),
+            "expires_ms": proto.tlv_get_u64(items, proto.TAG_LEASE_EXPIRES_MS),
+            "expires_us": proto.tlv_get_u64(items, proto.TAG_LEASE_EXPIRES_US),
+        }
+
+    def shutdown(self, keep_files: bool = False) -> dict:
+        payload = proto.tlv_u8(proto.TAG_KEEP_FILES, 1 if keep_files else 0)
+        items = self._call(proto.OP_SHUTDOWN, payload)
         self.close()
         clear_board_state(self.host)
-        return {"ok": True}
+        return {
+            "ok": True,
+            "keep_files": bool(keep_files),
+            "removed": proto.tlv_get_u32(items, proto.TAG_COUNT),
+            "workspaces_removed": proto.tlv_get_u32(items, proto.TAG_WS_REMOVED),
+            "kprobe_unloaded": bool(proto.tlv_get_u8(items, proto.TAG_KPROBE_UNLOADED)),
+        }
+
+    def ws_create(self, ws_id: str = "") -> dict:
+        p = proto.tlv_str(proto.TAG_WS_ID, ws_id) if ws_id else b""
+        items = self._call(proto.OP_WS_CREATE, p)
+        return {
+            "id": proto.tlv_get_str(items, proto.TAG_WS_ID),
+            "path": proto.tlv_get_str(items, proto.TAG_PATH),
+            "root": proto.tlv_get_str(items, proto.TAG_WS_ROOT),
+        }
+
+    def ws_list(self) -> list[dict]:
+        items = self._call(proto.OP_WS_LIST)
+        out = []
+        for raw in proto.tlv_all(items, proto.TAG_ENTRY):
+            ei = proto.decode_tlv(raw)
+            out.append({
+                "id": proto.tlv_get_str(ei, proto.TAG_WS_ID),
+                "path": proto.tlv_get_str(ei, proto.TAG_PATH),
+                "exists": bool(proto.tlv_get_u8(ei, proto.TAG_EXISTS)),
+            })
+        return out
+
+    def ws_rm(self, ws_id: str = "", remove_all: bool = False) -> dict:
+        p = bytearray()
+        if remove_all:
+            p += proto.tlv_u8(proto.TAG_ALL, 1)
+        elif ws_id:
+            p += proto.tlv_str(proto.TAG_WS_ID, ws_id)
+        items = self._call(proto.OP_WS_RM, bytes(p))
+        return {
+            "removed": proto.tlv_get_u32(items, proto.TAG_COUNT),
+            "workspaces_removed": proto.tlv_get_u32(items, proto.TAG_WS_REMOVED),
+            "root": proto.tlv_get_str(items, proto.TAG_WS_ROOT),
+        }
 
     def stat(self, paths: list[str], want_crc32: bool = False, want_sha256: bool = False) -> list[dict]:
         p = bytearray()
@@ -200,6 +294,25 @@ class BoardClient:
             "truncated": bool(proto.tlv_get_u8(items, proto.TAG_TRUNCATED)),
             "data": data,
         }
+
+    def read_many(self, paths: list[str], max_bytes: int = 65536) -> list[dict]:
+        if not paths:
+            return []
+        p = bytearray()
+        p += proto.tlv_u32(proto.TAG_MAX_BYTES, max_bytes)
+        for path in paths:
+            p += proto.tlv_str(proto.TAG_PATH, path)
+        items = self._call(proto.OP_READ_MANY, bytes(p))
+        out = []
+        for raw in proto.tlv_all(items, proto.TAG_ENTRY):
+            ei = proto.decode_tlv(raw)
+            out.append({
+                "path": proto.tlv_get_str(ei, proto.TAG_PATH),
+                "status": proto.tlv_get_i32(ei, proto.TAG_STATUS, 0),
+                "truncated": bool(proto.tlv_get_u8(ei, proto.TAG_TRUNCATED)),
+                "data": proto.tlv_first(ei, proto.TAG_DATA) or b"",
+            })
+        return out
 
     def grep(
         self,
@@ -605,13 +718,18 @@ class BoardClient:
             })
         return out
 
-    def proc_kill(self, pid: int, sig: int = 15) -> dict:
-        p = proto.tlv_u32(proto.TAG_PID, pid) + proto.tlv_i32(proto.TAG_SIGNAL, sig)
-        items = self._call(proto.OP_PROC_KILL, p)
-        return {
+    def proc_kill(self, pid: int, sig: int = 15, match: str = "") -> dict:
+        p = bytearray(proto.tlv_u32(proto.TAG_PID, pid) + proto.tlv_i32(proto.TAG_SIGNAL, sig))
+        if match:
+            p += proto.tlv_str(proto.TAG_MATCH, match)
+        items = self._call(proto.OP_PROC_KILL, bytes(p))
+        res = {
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
             "signal": proto.tlv_get_i32(items, proto.TAG_SIGNAL),
         }
+        if proto.tlv_first(items, proto.TAG_CMD) is not None:
+            res["cmd"] = proto.tlv_get_str(items, proto.TAG_CMD)
+        return res
 
     def kprobe_load(self, local_ko: str | Path | None = None, remote_ko: str = "/tmp/.sydb/board_probe.ko") -> dict:
         info = self.ping()

@@ -2,8 +2,11 @@ import hashlib
 import ftplib
 import json
 import os
+import posixpath
+import re
 import secrets
 import socket
+import subprocess
 import time
 from pathlib import Path
 
@@ -12,8 +15,33 @@ from . import protocol as proto
 DEFAULT_PORT = 23987
 DEFAULT_REMOTE_DIR = "/tmp/.sydb"
 DEFAULT_REMOTE_BIN = f"{DEFAULT_REMOTE_DIR}/boardd"
+DEFAULT_WS_ROOT = "/tmp/sydb"
+DEFAULT_IDLE_TIMEOUT = 1800
+WS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 STATE_DIR = Path.home() / ".cache" / "sydb" / "boards"
 SUPPORTED_ARCHES = ("arm64", "x86_64")
+
+
+def validate_ws_id(ws_id: str) -> str:
+    s = (ws_id or "").strip()
+    if not s or s in (".", "..") or not WS_ID_RE.fullmatch(s):
+        raise ValueError(f"invalid workspace id: {ws_id!r}")
+    return s
+
+
+def resolve_workspace_path(path: str, workspace: str) -> str:
+    if not workspace:
+        return path
+    ws = validate_ws_id(workspace)
+    if path.startswith("/"):
+        return path
+    root = f"{DEFAULT_WS_ROOT}/{ws}"
+    if not path or path == ".":
+        return root
+    joined = posixpath.normpath(f"{root}/{path}")
+    if joined != root and not joined.startswith(root + "/"):
+        raise ValueError(f"path escapes workspace {ws}: {path!r}")
+    return joined
 
 
 def normalize_arch(raw: str) -> str:
@@ -219,6 +247,7 @@ def ensure_boardd(
     remote_bin: str = DEFAULT_REMOTE_BIN,
     force: bool = False,
     arch: str = "",
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
 ) -> dict:
     user = user or os.environ.get("SYLIXOS_USER", "root")
     password = password or os.environ.get("SYLIXOS_PASSWORD", "root")
@@ -246,7 +275,7 @@ def ensure_boardd(
                     if old_tok:
                         proto.send_frame(sock, proto.OP_AUTH, 1, proto.tlv_str(proto.TAG_TOKEN, old_tok))
                         proto.recv_frame(sock)
-                    proto.send_frame(sock, proto.OP_SHUTDOWN, 2, b"")
+                    proto.send_frame(sock, proto.OP_SHUTDOWN, 2, proto.tlv_u8(proto.TAG_KEEP_FILES, 1))
                     proto.recv_frame(sock)
                 finally:
                     sock.close()
@@ -267,7 +296,13 @@ def ensure_boardd(
 
     new_token = token or secrets.token_hex(16)
     _ftp_upload(host, user, password, bin_path, remote_bin)
-    launch = f"{remote_bin} --port {use_port} --token {new_token} --pidfile {DEFAULT_REMOTE_DIR}/boardd.pid&"
+    use_idle = max(0, int(idle_timeout))
+    remote_dir = os.path.dirname(remote_bin) or DEFAULT_REMOTE_DIR
+    launch = (
+        f"{remote_bin} --port {use_port} --token {new_token} "
+        f"--pidfile {remote_dir}/boardd.pid --self-dir {remote_dir} "
+        f"--idle-timeout {use_idle}&"
+    )
     _telnet_exec(host, user, password, [f"chmod 755 {remote_bin}", launch])
 
     deadline = time.monotonic() + 5.0
@@ -299,3 +334,141 @@ def ensure_boardd(
         "upgraded": need_upgrade,
         "info": info,
     }
+
+
+def _tcp_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        return False
+    sock.close()
+    return True
+
+
+def _boardd_shell_best_effort(host: str, port: int, token: str, cmd: str, timeout_ms: int = 3000) -> None:
+    sock = socket.create_connection((host, port), timeout=max(1.0, timeout_ms / 1000.0))
+    try:
+        sock.settimeout(max(1.0, timeout_ms / 1000.0))
+        seq = 1
+        if token:
+            proto.send_frame(sock, proto.OP_AUTH, seq, proto.tlv_str(proto.TAG_TOKEN, token))
+            _, flags, _, _ = proto.recv_frame(sock)
+            if flags & proto.FLAG_ERROR:
+                return
+            seq += 1
+        payload = proto.tlv_str(proto.TAG_CMD, cmd) + proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
+        proto.send_frame(sock, proto.OP_SHELL, seq, payload)
+        proto.recv_frame(sock)
+    finally:
+        sock.close()
+
+
+def reboot_and_wait(
+    host: str,
+    port: int = DEFAULT_PORT,
+    token: str = "",
+    arch: str = "",
+    user: str = "",
+    password: str = "",
+    wait_ready: float = 60.0,
+    power_cmd: str = "",
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+) -> dict:
+    user = user or os.environ.get("SYLIXOS_USER", "root")
+    password = password or os.environ.get("SYLIXOS_PASSWORD", "root")
+    saved = load_board_state(host)
+    use_token = token or saved.get("token", "")
+    use_port = port if port else saved.get("port", DEFAULT_PORT)
+    old_info = probe_boardd(host, use_port, use_token, timeout=1.0)
+    old_pid = int(old_info.get("pid", 0)) if old_info is not None else 0
+    old_arch = (
+        normalize_arch(arch)
+        or (normalize_arch(old_info.get("arch", "")) if old_info is not None else "")
+        or normalize_arch(saved.get("arch", ""))
+    )
+
+    t0 = time.monotonic()
+    deadline = t0 + max(1.0, float(wait_ready))
+
+    if power_cmd:
+        subprocess.run(
+            power_cmd,
+            shell=True,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=min(30.0, max(5.0, float(wait_ready))),
+        )
+    elif old_info is not None:
+        try:
+            _boardd_shell_best_effort(host, use_port, use_token, "sync", timeout_ms=3000)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        try:
+            _boardd_shell_best_effort(host, use_port, use_token, "reboot", timeout_ms=2000)
+        except (OSError, ValueError, RuntimeError):
+            pass
+    else:
+        try:
+            _telnet_exec(host, user, password, ["sync", "reboot"], timeout=min(8.0, max(2.0, float(wait_ready))))
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    saw_disconnect = False
+    down_deadline = min(deadline, time.monotonic() + min(15.0, max(3.0, float(wait_ready) * 0.4)))
+    if old_pid > 0 or _tcp_port_open(host, use_port, timeout=0.5):
+        while time.monotonic() < down_deadline:
+            if not _tcp_port_open(host, use_port, timeout=0.5):
+                saw_disconnect = True
+                break
+            time.sleep(0.2)
+    else:
+        saw_disconnect = True
+
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        if not (_tcp_port_open(host, 23, timeout=0.5) or _tcp_port_open(host, use_port, timeout=0.5)):
+            time.sleep(0.3)
+            continue
+        try:
+            res = ensure_boardd(
+                host,
+                port=use_port,
+                token=token,
+                user=user,
+                password=password,
+                force=False,
+                arch=old_arch,
+                idle_timeout=idle_timeout,
+            )
+            info = res.get("info") or {}
+            new_pid = int(info.get("pid", 0))
+            if old_pid > 0 and new_pid == old_pid:
+                time.sleep(0.3)
+                continue
+            new_arch = normalize_arch(info.get("arch", "")) or res.get("arch", "") or old_arch
+            if not res.get("bootstrapped"):
+                state = dict(load_board_state(host))
+                state.update({
+                    "host": host,
+                    "port": res["port"],
+                    "token": res["token"],
+                    "arch": new_arch,
+                })
+                save_board_state(host, state)
+            return {
+                "ok": True,
+                "old_pid": old_pid,
+                "new_pid": new_pid,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "arch": new_arch,
+                "port": res["port"],
+                "bootstrapped": bool(res.get("bootstrapped")),
+                "saw_disconnect": saw_disconnect,
+            }
+        except (OSError, ValueError, RuntimeError, ftplib.all_errors) as exc:
+            last_err = exc
+            time.sleep(0.5)
+
+    detail = f": {last_err}" if last_err is not None else ""
+    raise TimeoutError(f"board {host} did not become ready within {wait_ready}s (old_pid={old_pid}){detail}")

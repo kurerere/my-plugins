@@ -15,23 +15,34 @@ arm64 与 x86-64 目标板默认优先使用 `<SKILL_DIR>/scripts/sydb.py`（仅
 ```bash
 python3 <SKILL_DIR>/scripts/sydb.py daemon start
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> ping
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> ps --grep node
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> lsof ipc.sock
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> net --listen --port 23987
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> read /tmp/app.log --tail 50
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> read /tmp/app.log --follow --cursor /tmp/app.cursor
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> grep "error" /tmp/app.log -i -C 2
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> patch /tmp/cfg.ini --old "8080" --new "9090"
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> put --verify local.bin /tmp/remote.bin
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> sync ./dist /tmp/dist --delete
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> exec --cwd /tmp --timeout 5000 -- /tmp/app --version
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shell "ts" --head 20
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kill <PID> --signal 30 --match app
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> lease acquire --owner dev --ttl-ms 60000
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> snapshot --out ./snap --pid <PID> --log /tmp/app.log --with-kprobe
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> forward -L 18080:127.0.0.1:80
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> reboot --wait-ready 60
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe load
-python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe summary
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe diff --interval 3.0 --top 20
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> kprobe unload
 python3 <SKILL_DIR>/scripts/sydb.py --board <IP> serial attach <SERIAL_HOST:PORT>
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shutdown
 ```
 
 - **关键边界**：
   - `exec` 走 `posix_spawnp` 加非阻塞双管道，支持环境变量、工作目录、大流量读写和超时 `SIGKILL`，用于 `/bin/*` 与业务 ELF。`shell` 走 `API_TShellExecBgEx` 且串行加锁，仅用于 `ts`/`mems`/`dmesg`/`netstat` 等 ttinyShell 内建命令。
   - 默认端口 `23987` 若被旧进程或孤儿进程占用，直接显式传 `--port <空闲端口>`。
-  - **`board_probe.ko` 生命周期**：使用时通过 `insmod`（或 `sydb.py kprobe load`）按目标架构安装，**使用完毕后务必通过 `rmmod board_probe.ko`（或 `sydb.py kprobe unload`）卸载**，并确保卸载前没有打开 `/dev/board_probe` 的占用操作。随后删除远端临时目录与 `/tmp/.sydb`，并执行 `shutdown` 与 `daemon stop`。
+  - **`board_probe.ko` 与临时资源生命周期**：`boardd` 支持 `--idle-timeout`（默认 `1800s`）空闲自退并自动卸载 `board_probe.ko`、清理托管工作区 `/tmp/sydb` 与 `/tmp/.sydb`；有效 `lease` 期内阻止空闲自退。任务结束仍建议主动执行 `shutdown`（仅保留现场时传 `--keep-files`）与 `daemon stop`。手动卸载 `kprobe` 前确保无打开 `/dev/board_probe` 的操作。
+  - **SylixOS 信号差异**：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），勿按 Linux 编号传 `10`/`12`。
 
 ## 备用路径：`telnet_runner.py` 与 `ftp_client.py`
 

@@ -10,12 +10,13 @@
 arm64 与 x86-64 目标板优先使用 `sydb.py gdb inspect` 或 `gdb bt`。工具会按目标架构自动选择对应交叉 GDB 与 sysroot，通过 ttinyShell 启动 `debug`、解析 `netstat -a` 的 `--TCP LISTEN--` 等待端口就绪，并以 MI2 无缓冲模式抓取线程、栈回溯与表达式值（`10.12.8.189` 实测中位数约 `1.6 s`）。完整参数见 [sydb.md](sydb.md)。
 
 ```bash
-python3 <SKILL_DIR>/scripts/sydb.py --board <IP> gdb inspect --elf ./app_unstripped --pid <PID> --port 23456 --break main --eval g_counter
-python3 <SKILL_DIR>/scripts/sydb.py --board <IP> gdb bt --elf ./app_unstripped --pid <PID> --port 23456
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> gdb inspect --elf ./app_unstripped --pid <PID> --break main --eval g_counter
+python3 <SKILL_DIR>/scripts/sydb.py --board <IP> gdb bt --elf ./app_unstripped --pid <PID> --all-threads --max-frames 16
 ```
 
-- 全局 `--port` 是 `boardd` 端口，`gdb ... --port` 是调试服务端口，两者独立。
-- `--pid` 附加模式下断开后目标继续存活；`--exec` 启动模式下断开会终止目标。
+- 全局 `--port` 是 `boardd` 端口，`gdb ... --port` 是调试服务端口（默认 `0`，自动避开占用端口并重试）。
+- `--all-threads` 内置在 `-thread-select <id>` 后执行 `flushregs`，避免 SylixOS debug stub 寄存器缓存导致多线程返回错栈；单线程失败降级记录 `error`。
+- `--pid` 附加模式下以 `-gdb-exit` 退出后目标继续存活（SylixOS 不支持 `-target-detach`）；`--exec` 启动模式下断开会终止目标。
 
 ## 手工备用流程（其他架构或长交互调试）
 

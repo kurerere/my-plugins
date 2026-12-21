@@ -3,17 +3,37 @@ import argparse
 import base64
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sydb_lib.bootstrap import DEFAULT_PORT, ensure_boardd
+from sydb_lib.bootstrap import (
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_PORT,
+    ensure_boardd,
+    reboot_and_wait,
+    resolve_workspace_path,
+)
 from sydb_lib.client import BoardClient
 from sydb_lib.daemon import daemon_call, daemon_running, serve_forever
-from sydb_lib.gdb_mi import DEFAULT_SYSROOT, gdb_inspect
+from sydb_lib.forward import LocalForwarder, RemoteForwarder
+from sydb_lib.gdb_mi import gdb_inspect
+from sydb_lib.observe import (
+    collect_snapshot,
+    kprobe_diff,
+    load_follow_cursor,
+    make_follow_cursor,
+    net_table,
+    read_follow_step,
+    save_follow_cursor,
+    sys_lsof,
+    sys_ps,
+)
 from sydb_lib.protocol import SydbError
 from sydb_lib.serial_proxy import SerialHub
 
@@ -47,12 +67,39 @@ def _ensure_daemon_bg() -> None:
     raise RuntimeError("failed to start sydb host daemon")
 
 
-def main() -> int:
+def _decode_daemon_data(method: str, data):
+    if method == "read_file" and isinstance(data, dict) and "data_b64" in data:
+        out = dict(data)
+        out["data"] = base64.b64decode(out.pop("data_b64"))
+        return out
+    if method == "read_many" and isinstance(data, list):
+        decoded = []
+        for ent in data:
+            if isinstance(ent, dict) and "data_b64" in ent:
+                item = dict(ent)
+                item["data"] = base64.b64decode(item.pop("data_b64"))
+                decoded.append(item)
+            else:
+                decoded.append(ent)
+        return decoded
+    return data
+
+
+def _resolve_forward_mode_spec(args) -> tuple[str, str]:
+    if args.local_spec:
+        return "local", args.local_spec
+    if args.remote_spec:
+        return "remote", args.remote_spec
+    return "", ""
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sydb")
     parser.add_argument("--board", default=os.environ.get("SYDB_BOARD", ""))
     parser.add_argument("--port", type=int, default=int(os.environ.get("SYDB_PORT", DEFAULT_PORT)))
     parser.add_argument("--token", default=os.environ.get("SYDB_TOKEN", ""))
     parser.add_argument("--arch", default=os.environ.get("SYDB_ARCH", ""))
+    parser.add_argument("--workspace", default=os.environ.get("SYDB_WORKSPACE", ""))
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -60,7 +107,64 @@ def main() -> int:
     sub.add_parser("ping")
     p_bs = sub.add_parser("bootstrap")
     p_bs.add_argument("--force", action="store_true")
-    sub.add_parser("shutdown")
+    p_bs.add_argument("--idle-timeout", type=int, default=int(os.environ.get("SYDB_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT)))
+    p_sd = sub.add_parser("shutdown")
+    p_sd.add_argument("--keep-files", action="store_true")
+
+    p_rb = sub.add_parser("reboot")
+    p_rb.add_argument("--wait-ready", type=float, default=60.0)
+    p_rb.add_argument("--power-cmd", default="")
+    p_rb.add_argument("--idle-timeout", type=int, default=int(os.environ.get("SYDB_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT)))
+
+    p_lease = sub.add_parser("lease")
+    p_lease.add_argument("lease_cmd", choices=("status", "acquire", "renew", "release"))
+    p_lease.add_argument("--owner", default="")
+    p_lease.add_argument("--id", dest="lease_id", default="")
+    p_lease.add_argument("--note", default="")
+    p_lease.add_argument("--ttl-ms", type=int, default=60000)
+
+    p_ps = sub.add_parser("ps")
+    p_ps.add_argument("--pid", type=int)
+    p_ps.add_argument("--grep", default="")
+
+    p_lsof = sub.add_parser("lsof")
+    p_lsof.add_argument("substr")
+
+    p_net = sub.add_parser("net")
+    p_net.add_argument("--listen", action="store_true")
+    p_net.add_argument("--port", dest="net_port", type=int)
+
+    p_kill = sub.add_parser("kill")
+    p_kill.add_argument("pid", type=int)
+    p_kill.add_argument(
+        "--signal",
+        type=int,
+        default=15,
+        help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
+    )
+    p_kill.add_argument("--match", default="")
+
+    p_snap = sub.add_parser("snapshot")
+    p_snap.add_argument("--out", required=True)
+    p_snap.add_argument("--pid", action="extend", nargs="+", type=int, default=[])
+    p_snap.add_argument("--log", action="extend", nargs="+", default=[])
+    p_snap.add_argument("--with-kprobe", action="store_true")
+
+    p_fwd = sub.add_parser("forward")
+    p_fwd_grp = p_fwd.add_mutually_exclusive_group()
+    p_fwd_grp.add_argument("-L", dest="local_spec", default="")
+    p_fwd_grp.add_argument("-R", dest="remote_spec", default="")
+    p_fwd.add_argument("fwd_args", nargs="*")
+
+    p_tmp = sub.add_parser("tmp")
+    tsub = p_tmp.add_subparsers(dest="tmp_cmd", required=True)
+    p_tcreate = tsub.add_parser("create")
+    p_tcreate.add_argument("ws_id", nargs="?", default="")
+    tsub.add_parser("ls")
+    p_trm = tsub.add_parser("rm")
+    p_trm.add_argument("ws_id", nargs="?", default="")
+    p_trm.add_argument("--all", action="store_true")
+    tsub.add_parser("clean")
 
     p_stat = sub.add_parser("stat")
     p_stat.add_argument("paths", nargs="+")
@@ -80,6 +184,10 @@ def main() -> int:
     p_read.add_argument("--end-line", type=int)
     p_read.add_argument("--tail", type=int)
     p_read.add_argument("--max-bytes", type=int, default=262144)
+    p_read.add_argument("--follow", action="store_true")
+    p_read.add_argument("--interval", type=float, default=0.5)
+    p_read.add_argument("--cursor", default="")
+    p_read.add_argument("--max-polls", type=int, default=0)
 
     p_grep = sub.add_parser("grep")
     p_grep.add_argument("pattern")
@@ -168,7 +276,13 @@ def main() -> int:
     p_pstat.add_argument("--pid", type=int)
     p_pkill = psub.add_parser("kill")
     p_pkill.add_argument("pid", type=int)
-    p_pkill.add_argument("--signal", type=int, default=15)
+    p_pkill.add_argument(
+        "--signal",
+        type=int,
+        default=15,
+        help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
+    )
+    p_pkill.add_argument("--match", default="")
 
     p_ser = sub.add_parser("serial")
     ssub = p_ser.add_subparsers(dest="ser_cmd", required=True)
@@ -192,16 +306,20 @@ def main() -> int:
     p_ginsp.add_argument("--elf", required=True)
     p_ginsp.add_argument("--pid", type=int)
     p_ginsp.add_argument("--exec", dest="remote_exec", default="")
-    p_ginsp.add_argument("--port", dest="gdb_port", type=int, default=23456)
+    p_ginsp.add_argument("--port", dest="gdb_port", type=int, default=0)
     p_ginsp.add_argument("--break", dest="bp", default="")
     p_ginsp.add_argument("--eval", action="append", default=[])
     p_ginsp.add_argument("--sysroot", default="")
+    p_ginsp.add_argument("--all-threads", action="store_true")
+    p_ginsp.add_argument("--max-frames", type=int, default=0)
     p_gbt = gsub.add_parser("bt")
     p_gbt.add_argument("--elf", required=True)
     p_gbt.add_argument("--pid", type=int)
     p_gbt.add_argument("--exec", dest="remote_exec", default="")
-    p_gbt.add_argument("--port", dest="gdb_port", type=int, default=23456)
+    p_gbt.add_argument("--port", dest="gdb_port", type=int, default=0)
     p_gbt.add_argument("--sysroot", default="")
+    p_gbt.add_argument("--all-threads", action="store_true")
+    p_gbt.add_argument("--max-frames", type=int, default=0)
 
     p_kp = sub.add_parser("kprobe")
     ksub = p_kp.add_subparsers(dest="kp_cmd", required=True)
@@ -223,6 +341,9 @@ def main() -> int:
     p_klog.add_argument("--since", type=int, default=0)
     p_klog.add_argument("--max-bytes", type=int, default=32768)
     ksub.add_parser("cpus")
+    p_kdiff = ksub.add_parser("diff")
+    p_kdiff.add_argument("--interval", type=float, default=3.0)
+    p_kdiff.add_argument("--top", type=int, default=20)
 
     p_dm = sub.add_parser("daemon")
     dsub = p_dm.add_subparsers(dest="dm_cmd", required=True)
@@ -230,7 +351,11 @@ def main() -> int:
     dsub.add_parser("stop")
     dsub.add_parser("status")
     dsub.add_parser("_serve")
+    return parser
 
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
 
     if args.cmd == "daemon":
@@ -311,16 +436,109 @@ def main() -> int:
                 _emit(daemon_call({"action": "serial_detach", "target": args.target}), args.json)
             return 0
 
+    if args.cmd == "forward" and args.fwd_args and args.fwd_args[0] in ("ls", "rm"):
+        if args.fwd_args[0] == "ls":
+            if not daemon_running():
+                _emit({"ok": True, "data": []}, args.json)
+                return 0
+            r = daemon_call({"action": "forward_ls"})
+            _emit(r, args.json)
+            return 0 if r.get("ok") else 1
+        if len(args.fwd_args) < 2:
+            print("error: forward rm <id> is required", file=sys.stderr)
+            return 2
+        if not daemon_running():
+            _emit({"ok": False, "error": "host daemon not running"}, args.json)
+            return 1
+        r = daemon_call({"action": "forward_rm", "id": args.fwd_args[1]})
+        _emit(r, args.json)
+        return 0 if r.get("ok") else 1
+
     if not args.board:
         print("error: --board <ip> or SYDB_BOARD is required", file=sys.stderr)
         return 2
 
     if args.cmd == "bootstrap":
-        res = ensure_boardd(args.board, args.port, args.token, force=args.force, arch=args.arch)
+        res = ensure_boardd(
+            args.board,
+            args.port,
+            args.token,
+            force=args.force,
+            arch=args.arch,
+            idle_timeout=args.idle_timeout,
+        )
         _emit(res, args.json)
         return 0
 
-    use_daemon = (not args.direct) and daemon_running() and args.cmd not in ("put", "get", "sync", "gdb")
+    if args.cmd == "reboot":
+        res = reboot_and_wait(
+            args.board,
+            port=args.port,
+            token=args.token,
+            arch=args.arch,
+            wait_ready=args.wait_ready,
+            power_cmd=args.power_cmd,
+            idle_timeout=args.idle_timeout,
+        )
+        _emit(res, args.json)
+        return 0
+
+    if args.cmd == "forward":
+        mode, spec = _resolve_forward_mode_spec(args)
+        if args.fwd_args:
+            if args.fwd_args[0] != "add" or not mode or not spec:
+                print("error: usage: forward <-L|-R> <spec> | forward add <-L|-R> <spec> | forward ls | forward rm <id>", file=sys.stderr)
+                return 2
+            bs = ensure_boardd(args.board, args.port, args.token, force=False, arch=args.arch)
+            _ensure_daemon_bg()
+            r = daemon_call({
+                "action": "forward_add",
+                "host": args.board,
+                "port": bs["port"],
+                "token": bs["token"],
+                "mode": mode,
+                "spec": spec,
+            })
+            _emit(r, args.json)
+            return 0 if r.get("ok") else 1
+        if not mode or not spec:
+            print("error: -L <spec> or -R <spec> is required", file=sys.stderr)
+            return 2
+        bs = ensure_boardd(args.board, args.port, args.token, force=False, arch=args.arch)
+        fwd: LocalForwarder | RemoteForwarder = (
+            LocalForwarder(args.board, bs["port"], spec, token=bs["token"])
+            if mode == "local"
+            else RemoteForwarder(args.board, bs["port"], spec, token=bs["token"])
+        )
+        stop_ev = threading.Event()
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+
+        def _on_sig(_signum, _frame):
+            stop_ev.set()
+
+        signal.signal(signal.SIGINT, _on_sig)
+        signal.signal(signal.SIGTERM, _on_sig)
+        fwd.start()
+        try:
+            sys.stdout.write(json.dumps({"ok": True, **fwd.status()}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            while not stop_ev.is_set():
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            fwd.stop()
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        return 0
+
+    direct_cmd = args.cmd in ("put", "get", "sync", "gdb", "reboot", "forward", "snapshot", "kprobe_diff", "read_follow")
+    if args.cmd == "read" and args.follow:
+        direct_cmd = True
+    if args.cmd == "kprobe" and args.kp_cmd == "diff":
+        direct_cmd = True
+    use_daemon = (not args.direct) and daemon_running() and (not direct_cmd)
 
     def call_board(method: str, **kwargs):
         if use_daemon:
@@ -345,30 +563,128 @@ def main() -> int:
                 if "code" in r:
                     raise SydbError(r["code"], r.get("error", "error"))
                 raise RuntimeError(r.get("error", "daemon call failed"))
-            data = r["data"]
-            if method == "read_file" and isinstance(data, dict) and "data_b64" in data:
-                data = dict(data)
-                data["data"] = base64.b64decode(data.pop("data_b64"))
-            return data
+            return _decode_daemon_data(method, r["data"])
         with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
             return getattr(cli, method)(**kwargs)
+
+    class _ObsProxy:
+        def list_dir(self, path: str, max_depth: int = 1, glob: str = ""):
+            return call_board("list_dir", path=path, max_depth=max_depth, glob=glob)
+
+        def read_many(self, paths: list[str], max_bytes: int = 65536):
+            return call_board("read_many", paths=paths, max_bytes=max_bytes)
+
+        def read_file(self, path: str, max_bytes: int = 65536):
+            return call_board("read_file", path=path, max_bytes=max_bytes)
+
+        def shell_cmd(self, cmd: str, timeout_ms: int = 5000):
+            return call_board("shell_cmd", cmd=cmd, timeout_ms=timeout_ms)
+
+    def rpath(p: str) -> str:
+        return resolve_workspace_path(p, args.workspace)
 
     if args.cmd == "ping":
         _emit(call_board("ping"), args.json)
         return 0
     if args.cmd == "shutdown":
-        _emit(call_board("shutdown"), args.json)
+        _emit(call_board("shutdown", keep_files=args.keep_files), args.json)
         return 0
+    if args.cmd == "lease":
+        _emit(
+            call_board(
+                "lease",
+                action=args.lease_cmd,
+                owner=args.owner,
+                lease_id=args.lease_id,
+                note=args.note,
+                ttl_ms=args.ttl_ms,
+            ),
+            args.json,
+        )
+        return 0
+    if args.cmd == "ps":
+        obs_cli = _ObsProxy() if use_daemon else None
+        if obs_cli is not None:
+            _emit(sys_ps(obs_cli, pid=args.pid, grep=args.grep), args.json)
+        else:
+            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+                _emit(sys_ps(cli, pid=args.pid, grep=args.grep), args.json)
+        return 0
+    if args.cmd == "lsof":
+        obs_cli = _ObsProxy() if use_daemon else None
+        if obs_cli is not None:
+            _emit(sys_lsof(obs_cli, args.substr), args.json)
+        else:
+            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+                _emit(sys_lsof(cli, args.substr), args.json)
+        return 0
+    if args.cmd == "net":
+        obs_cli = _ObsProxy() if use_daemon else None
+        if obs_cli is not None:
+            _emit(net_table(obs_cli, listen_only=args.listen, port=args.net_port), args.json)
+        else:
+            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+                _emit(net_table(cli, listen_only=args.listen, port=args.net_port), args.json)
+        return 0
+    if args.cmd == "kill":
+        _emit(call_board("proc_kill", pid=args.pid, sig=args.signal, match=args.match), args.json)
+        return 0
+    if args.cmd == "tmp":
+        if args.tmp_cmd == "create":
+            _emit(call_board("ws_create", ws_id=args.ws_id), args.json)
+            return 0
+        if args.tmp_cmd == "ls":
+            _emit(call_board("ws_list"), args.json)
+            return 0
+        if args.tmp_cmd == "rm":
+            if not args.all and not args.ws_id:
+                print("error: workspace id or --all is required", file=sys.stderr)
+                return 2
+            _emit(call_board("ws_rm", ws_id=args.ws_id, remove_all=args.all), args.json)
+            return 0
+        if args.tmp_cmd == "clean":
+            _emit(call_board("ws_rm", remove_all=True), args.json)
+            return 0
     if args.cmd == "stat":
-        _emit(call_board("stat", paths=args.paths, want_crc32=args.crc32, want_sha256=args.sha256), args.json)
+        _emit(call_board("stat", paths=[rpath(p) for p in args.paths], want_crc32=args.crc32, want_sha256=args.sha256), args.json)
         return 0
     if args.cmd == "ls":
-        _emit(call_board("list_dir", path=args.path, max_depth=args.depth, glob=args.glob), args.json)
+        _emit(call_board("list_dir", path=rpath(args.path), max_depth=args.depth, glob=args.glob), args.json)
         return 0
     if args.cmd == "read":
+        target = rpath(args.path)
+        if args.follow:
+            cur = load_follow_cursor(args.cursor, target) if args.cursor else make_follow_cursor(target)
+            polls = 0
+            try:
+                with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+                    while True:
+                        step = read_follow_step(cli, target, cursor=cur, max_bytes=args.max_bytes)
+                        cur = step["cursor"]
+                        if args.cursor:
+                            save_follow_cursor(args.cursor, cur)
+                        if args.json:
+                            if step["data"] or step["rotated"] or not step["exists"] or args.max_polls == 1:
+                                out_step = {k: v for k, v in step.items() if k != "data"}
+                                sys.stdout.write(json.dumps(out_step, ensure_ascii=False) + "\n")
+                                sys.stdout.flush()
+                        else:
+                            if step["rotated"]:
+                                sys.stderr.write(f"[rotated: {step['rotation_reason']}]\n")
+                                sys.stderr.flush()
+                            if step["data"]:
+                                sys.stdout.buffer.write(step["data"])
+                                sys.stdout.buffer.flush()
+                        polls += 1
+                        if args.max_polls > 0 and polls >= args.max_polls:
+                            break
+                        time.sleep(max(0.05, args.interval))
+            except KeyboardInterrupt:
+                return 0
+            return 0
         res = call_board(
             "read_file",
-            path=args.path,
+            path=target,
             offset=args.offset,
             length=args.length,
             start_line=args.start_line,
@@ -385,7 +701,7 @@ def main() -> int:
     if args.cmd == "grep":
         res = call_board(
             "grep",
-            path=args.path,
+            path=rpath(args.path),
             pattern=args.pattern,
             ignore_case=args.ignore_case,
             context=args.context,
@@ -395,39 +711,48 @@ def main() -> int:
         _emit(res if args.json else res["output"], args.json)
         return 0
     if args.cmd == "write":
+        target = rpath(args.path)
+        if args.workspace:
+            call_board("ws_create", ws_id=args.workspace)
         data = Path(args.from_file).read_bytes() if args.from_file else args.data.encode("utf-8")
         mode = int(args.mode, 8) if args.mode else None
         _emit(
-            call_board("write_file", path=args.path, data=data, mode=mode, atomic=not args.no_atomic, append=args.append),
+            call_board("write_file", path=target, data=data, mode=mode, atomic=not args.no_atomic, append=args.append),
             args.json,
         )
         return 0
     if args.cmd == "patch":
         _emit(
-            call_board("patch_file", path=args.path, old_text=args.old, new_text=args.new, replace_all=args.all),
+            call_board("patch_file", path=rpath(args.path), old_text=args.old, new_text=args.new, replace_all=args.all),
             args.json,
         )
         return 0
     if args.cmd == "rm":
-        _emit(call_board("rm", paths=args.paths, recursive=args.recursive), args.json)
+        _emit(call_board("rm", paths=[rpath(p) for p in args.paths], recursive=args.recursive), args.json)
         return 0
     if args.cmd == "mkdir":
-        _emit(call_board("mkdir", path=args.path, mode=int(args.mode, 8)), args.json)
+        target = rpath(args.path)
+        if args.workspace:
+            call_board("ws_create", ws_id=args.workspace)
+        _emit(call_board("mkdir", path=target, mode=int(args.mode, 8)), args.json)
         return 0
     if args.cmd == "mv":
-        _emit(call_board("mv", src=args.src, dst=args.dst), args.json)
+        _emit(call_board("mv", src=rpath(args.src), dst=rpath(args.dst)), args.json)
         return 0
     if args.cmd == "chmod":
-        _emit(call_board("chmod", path=args.path, mode=int(args.mode, 8)), args.json)
+        _emit(call_board("chmod", path=rpath(args.path), mode=int(args.mode, 8)), args.json)
         return 0
     if args.cmd == "exec":
         argv = list(args.argv)
         if argv and argv[0] == "--":
             argv = argv[1:]
+        if argv and args.workspace:
+            argv[0] = rpath(argv[0])
+        cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
         res = call_board(
             "exec_cmd",
             argv=argv,
-            cwd=args.cwd,
+            cwd=cwd,
             env=args.env,
             stdin_data=b"",
             timeout_ms=args.timeout,
@@ -469,13 +794,17 @@ def main() -> int:
             argv = list(args.argv)
             if argv and argv[0] == "--":
                 argv = argv[1:]
-            _emit(call_board("proc_spawn", argv=argv, cwd=args.cwd, env=args.env, log_path=args.log), args.json)
+            if argv and args.workspace:
+                argv[0] = rpath(argv[0])
+            cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
+            log_path = rpath(args.log) if args.log else ""
+            _emit(call_board("proc_spawn", argv=argv, cwd=cwd, env=args.env, log_path=log_path), args.json)
             return 0
         if args.proc_cmd == "status":
             _emit(call_board("proc_status", pid=args.pid), args.json)
             return 0
         if args.proc_cmd == "kill":
-            _emit(call_board("proc_kill", pid=args.pid, sig=args.signal), args.json)
+            _emit(call_board("proc_kill", pid=args.pid, sig=args.signal, match=args.match), args.json)
             return 0
     if args.cmd == "kprobe":
         if args.kp_cmd == "load":
@@ -511,17 +840,37 @@ def main() -> int:
         if args.kp_cmd == "cpus":
             _emit(call_board("kprobe_cpus"), args.json)
             return 0
+        if args.kp_cmd == "diff":
+            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+                _emit(kprobe_diff(cli, interval=args.interval, top=args.top), args.json)
+                return 0
 
     with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
+        if args.cmd == "snapshot":
+            res = collect_snapshot(
+                cli,
+                args.out,
+                pids=args.pid,
+                logs=[rpath(p) for p in args.log],
+                with_kprobe=args.with_kprobe,
+            )
+            _emit(res, args.json)
+            return 0
         if args.cmd == "put":
+            target = rpath(args.remote)
+            if args.workspace:
+                cli.ws_create(args.workspace)
             mode = int(args.mode, 8) if args.mode else None
-            _emit(cli.put_file(args.local, args.remote, mode, want_sha256=args.verify), args.json)
+            _emit(cli.put_file(args.local, target, mode, want_sha256=args.verify), args.json)
             return 0
         if args.cmd == "get":
-            _emit(cli.get_file(args.remote, args.local, args.offset, args.length, args.verify), args.json)
+            _emit(cli.get_file(rpath(args.remote), args.local, args.offset, args.length, args.verify), args.json)
             return 0
         if args.cmd == "sync":
-            _emit(cli.sync_dir(args.local_dir, args.remote_dir, delete=args.delete), args.json)
+            target = rpath(args.remote_dir)
+            if args.workspace:
+                cli.ws_create(args.workspace)
+            _emit(cli.sync_dir(args.local_dir, target, delete=args.delete), args.json)
             return 0
         if args.cmd == "gdb":
             if args.gdb_cmd == "inspect":
@@ -534,6 +883,8 @@ def main() -> int:
                     breakpoint=args.bp,
                     expressions=args.eval,
                     sysroot=args.sysroot,
+                    all_threads=args.all_threads,
+                    max_frames=args.max_frames,
                 )
                 _emit(res, True)
                 return 0
@@ -547,6 +898,8 @@ def main() -> int:
                     breakpoint="",
                     expressions=[],
                     sysroot=args.sysroot,
+                    all_threads=args.all_threads,
+                    max_frames=args.max_frames,
                 )
                 _emit(res, True)
                 return 0

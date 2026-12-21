@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import ftplib
 import json
@@ -8,6 +9,7 @@ import secrets
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import protocol as proto
@@ -220,6 +222,43 @@ def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_pa
             ftp.close()
 
 
+@contextmanager
+def _host_lock(host: str):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", host)
+    lock_path = STATE_DIR / f".{safe}.lock"
+    with lock_path.open("a+") as fp:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+def _probe_lease_active(host: str, port: int, token: str = "", timeout: float = 0.8) -> bool:
+    try:
+        res = _send_with_auth(
+            host,
+            port,
+            token,
+            proto.OP_LEASE,
+            proto.tlv_str(proto.TAG_LEASE_ACTION, "status"),
+            timeout=timeout,
+            nodelay=True,
+            check_auth_error=True,
+            fixed_seq=True,
+        )
+        if res is None:
+            return False
+        flags, payload = res
+        if flags & proto.FLAG_ERROR:
+            return False
+        items = proto.decode_tlv(payload)
+        return bool(proto.tlv_get_u8(items, proto.TAG_LEASE_ACTIVE))
+    except Exception:
+        return False
+
+
 def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeout: float = 8.0) -> list[str]:
     outputs: list[str] = []
     sock = socket.create_connection((host, 23), timeout=timeout)
@@ -254,7 +293,10 @@ def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeo
         sock.sendall((user + "\r\n").encode("utf-8"))
         read_until((b"Password:", b"password:"), 5.0)
         sock.sendall((password + "\r\n").encode("utf-8"))
-        read_until((b"#", b"$", b">"), 5.0)
+        login_fail = (b"login fail", b"Login fail", b"Login incorrect", b"Authentication failed")
+        resp = read_until(login_fail + (b"#", b"$", b">"), 5.0)
+        if any(pat in resp for pat in login_fail):
+            raise RuntimeError("telnet login failed")
         for cmd in commands:
             sock.sendall((cmd + "\r\n").encode("utf-8"))
             out = read_until((b"#", b"$", b">"), 4.0)
@@ -285,27 +327,51 @@ def ensure_boardd(
     arch: str = "",
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
 ) -> dict:
-    user, password, saved, use_token, use_port = _resolve_board_conn(host, port, token, user, password)
-    req_arch = normalize_arch(arch or os.environ.get("SYDB_ARCH", "") or saved.get("arch", ""))
-    bin_path = boardd_bin or (repo_default_boardd(req_arch) if req_arch else None)
-    local_sha = local_boardd_sha256(bin_path) if bin_path is not None else ""
-    need_upgrade = bool(
-        not force
-        and local_sha
-        and saved.get("port") == use_port
-        and saved.get("bin_sha256")
-        and saved.get("bin_sha256") != local_sha
-    )
+    with _host_lock(host):
+        user, password, saved, use_token, use_port = _resolve_board_conn(host, port, token, user, password)
+        req_arch = normalize_arch(arch or os.environ.get("SYDB_ARCH", "") or saved.get("arch", ""))
+        bin_path = boardd_bin or (repo_default_boardd(req_arch) if req_arch else None)
+        local_sha = local_boardd_sha256(bin_path) if bin_path is not None else ""
+        need_upgrade = bool(
+            not force
+            and local_sha
+            and saved.get("port") == use_port
+            and saved.get("bin_sha256")
+            and saved.get("bin_sha256") != local_sha
+        )
 
-    if force or need_upgrade:
-        old_tok = use_token
-        old_port = use_port
-        if probe_boardd(host, old_port, old_tok, timeout=0.6) is not None:
+        old_info = probe_boardd(host, use_port, use_token, timeout=0.6 if (force or need_upgrade) else 1.0)
+        if not force and not need_upgrade and old_info is not None:
+            return {"host": host, "port": use_port, "token": use_token, "bootstrapped": False, "info": old_info}
+
+        if need_upgrade and old_info is not None and _probe_lease_active(host, use_port, use_token):
+            return {
+                "host": host,
+                "port": use_port,
+                "token": use_token,
+                "bootstrapped": False,
+                "upgraded": False,
+                "upgrade_deferred_by_lease": True,
+                "info": old_info,
+            }
+
+        use_arch = req_arch or (detect_board_arch(host, user, password) if boardd_bin is None else "arm64")
+        if boardd_bin is None:
+            bin_path = repo_default_boardd(use_arch)
+            local_sha = local_boardd_sha256(bin_path)
+        if bin_path is None or not bin_path.is_file():
+            raise FileNotFoundError(f"boardd binary not found: {bin_path}")
+
+        stage_swap = (force or need_upgrade) and old_info is not None
+        upload_path = f"{remote_bin}.new" if stage_swap else remote_bin
+        _ftp_upload(host, user, password, bin_path, upload_path)
+
+        if stage_swap:
             try:
                 _send_with_auth(
                     host,
-                    old_port,
-                    old_tok,
+                    use_port,
+                    use_token,
                     proto.OP_SHUTDOWN,
                     proto.tlv_u8(proto.TAG_KEEP_FILES, 1),
                     timeout=1.0,
@@ -314,58 +380,47 @@ def ensure_boardd(
                 time.sleep(0.2)
             except Exception:
                 pass
-    if not force and not need_upgrade:
-        info = probe_boardd(host, use_port, use_token, timeout=1.0)
-        if info is not None:
-            return {"host": host, "port": use_port, "token": use_token, "bootstrapped": False, "info": info}
 
-    use_arch = req_arch or (detect_board_arch(host, user, password) if boardd_bin is None else "arm64")
-    if boardd_bin is None:
-        bin_path = repo_default_boardd(use_arch)
-        local_sha = local_boardd_sha256(bin_path)
-    if bin_path is None or not bin_path.is_file():
-        raise FileNotFoundError(f"boardd binary not found: {bin_path}")
+        new_token = token or secrets.token_hex(16)
+        use_idle = max(0, int(idle_timeout))
+        remote_dir = posixpath.dirname(remote_bin) or DEFAULT_REMOTE_DIR
+        launch = (
+            f"{remote_bin} --port {use_port} --token {new_token} "
+            f"--pidfile {remote_dir}/boardd.pid --self-dir {remote_dir} "
+            f"--idle-timeout {use_idle}&"
+        )
+        cmds = [f"rm -f {remote_bin}", f"mv {upload_path} {remote_bin}", f"chmod 755 {remote_bin}", launch] if stage_swap else [f"chmod 755 {remote_bin}", launch]
+        _telnet_exec(host, user, password, cmds)
 
-    new_token = token or secrets.token_hex(16)
-    _ftp_upload(host, user, password, bin_path, remote_bin)
-    use_idle = max(0, int(idle_timeout))
-    remote_dir = posixpath.dirname(remote_bin) or DEFAULT_REMOTE_DIR
-    launch = (
-        f"{remote_bin} --port {use_port} --token {new_token} "
-        f"--pidfile {remote_dir}/boardd.pid --self-dir {remote_dir} "
-        f"--idle-timeout {use_idle}&"
-    )
-    _telnet_exec(host, user, password, [f"chmod 755 {remote_bin}", launch])
+        deadline = time.monotonic() + 5.0
+        info = None
+        while time.monotonic() < deadline:
+            info = probe_boardd(host, use_port, new_token, timeout=0.8)
+            if info is not None:
+                break
+            time.sleep(0.1)
+        if info is None:
+            raise RuntimeError(f"boardd failed to become ready on {host}:{use_port}")
 
-    deadline = time.monotonic() + 5.0
-    info = None
-    while time.monotonic() < deadline:
-        info = probe_boardd(host, use_port, new_token, timeout=0.8)
-        if info is not None:
-            break
-        time.sleep(0.1)
-    if info is None:
-        raise RuntimeError(f"boardd failed to become ready on {host}:{use_port}")
-
-    detected_arch = normalize_arch(info.get("arch", "")) or use_arch
-    state = {
-        "host": host,
-        "port": use_port,
-        "token": new_token,
-        "arch": detected_arch,
-        "remote_bin": remote_bin,
-        "bin_sha256": local_sha,
-    }
-    save_board_state(host, state)
-    return {
-        "host": host,
-        "port": use_port,
-        "token": new_token,
-        "arch": detected_arch,
-        "bootstrapped": True,
-        "upgraded": need_upgrade,
-        "info": info,
-    }
+        detected_arch = normalize_arch(info.get("arch", "")) or use_arch
+        state = {
+            "host": host,
+            "port": use_port,
+            "token": new_token,
+            "arch": detected_arch,
+            "remote_bin": remote_bin,
+            "bin_sha256": local_sha,
+        }
+        save_board_state(host, state)
+        return {
+            "host": host,
+            "port": use_port,
+            "token": new_token,
+            "arch": detected_arch,
+            "bootstrapped": True,
+            "upgraded": need_upgrade,
+            "info": info,
+        }
 
 
 def _tcp_port_open(host: str, port: int, timeout: float = 0.5) -> bool:

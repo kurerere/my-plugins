@@ -1,4 +1,5 @@
 import base64
+import ftplib
 import json
 import os
 import socket
@@ -153,9 +154,22 @@ def _handle_board_call(state: _State, req: dict) -> dict:
                 if attempt == 0 and (not sent or retryable):
                     continue
                 break
-            except ValueError as exc:
+            except (ValueError, RuntimeError, ftplib.Error) as exc:
                 return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": str(last_exc)}
+
+
+def _get_or_attach_serial(state: _State, target: str) -> SerialHub:
+    host, port_s = target.rsplit(":", 1)
+    port = int(port_s)
+    with state.mu:
+        existing = state.serials.get(target)
+        if existing is not None and existing.status()["connected"]:
+            return existing
+        hub = SerialHub(host, port)
+        hub.start()
+        state.serials[target] = hub
+        return hub
 
 
 def _handle_rpc(state: _State, req: dict) -> dict:
@@ -212,30 +226,17 @@ def _handle_rpc(state: _State, req: dict) -> dict:
 
     if action == "serial_attach":
         target = req["target"]
-        host, port_s = target.rsplit(":", 1)
-        port = int(port_s)
-        with state.mu:
-            if target in state.serials and state.serials[target].status()["connected"]:
-                return {"ok": True, "data": state.serials[target].status()}
-            hub = SerialHub(host, port)
-            hub.start()
-            state.serials[target] = hub
-            return {"ok": True, "data": hub.status()}
+        hub = _get_or_attach_serial(state, target)
+        return {"ok": True, "data": hub.status()}
 
     if action == "serial_tail":
         target = req["target"]
-        with state.mu:
-            hub = state.serials.get(target)
-        if not hub:
-            return {"ok": False, "error": f"serial not attached: {target}"}
+        hub = _get_or_attach_serial(state, target)
         return {"ok": True, "data": hub.tail(int(req.get("lines", 50)), clean=bool(req.get("clean", True)))}
 
     if action == "serial_send":
         target = req["target"]
-        with state.mu:
-            hub = state.serials.get(target)
-        if not hub:
-            return {"ok": False, "error": f"serial not attached: {target}"}
+        hub = _get_or_attach_serial(state, target)
         out = hub.send(
             req.get("cmd", ""),
             req.get("wait", "#"),

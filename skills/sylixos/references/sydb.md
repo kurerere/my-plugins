@@ -6,11 +6,13 @@
 python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>] [--arch <arm64|x86_64>] [--workspace <id>] [--direct] [--json] <subcommand> ...
 ```
 
+`--board`/`--token`/`--arch`/`--workspace`/`--direct`/`--json` 也可放在子命令后（`exec` / `proc spawn` 目标命令之后及 `--` 之后的参数不会提升）；`--port` 须放在子命令前以避免与 `net --port`、`gdb ... --port` 冲突。
+
 ## 子命令一览
 
 ### 生命周期与工作区
 - `ping`：返回 `version`、`arch`、`pid`、`caps`、`caps_names`（含 `kprobe`/`kill_match`/`lease`/`read_many`/`forward`/`proc_ctrl`）。
-- `bootstrap [--force] [--idle-timeout 1800]`：按目标架构检查或强制重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`；本地二进制 SHA-256 变化时自动停旧升级。`--idle-timeout` 设置空闲自退秒数（`0` 关闭）。
+- `bootstrap [--force] [--idle-timeout 1800]`：按目标架构检查或强制重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`；本地二进制 SHA-256 变化时在 per-host 文件锁保护下自动升级——若远端持有活跃 `lease` 则延迟升级并保留旧 `boardd`（返回 `upgrade_deferred_by_lease: true`），否则先通过 FTP 上传 `.new` 暂存，成功后再停旧并 `mv` 切换，避免认证/上传失败误杀健康进程。`--idle-timeout` 设置空闲自退秒数（`0` 关闭）。
 - `shutdown [--keep-files]`：有界等待进行中请求与关闭所有转发后退出；默认自动卸载 `board_probe.ko`、删除受管 `/tmp/sydb/*` 与 `/tmp/.sydb`，传 `--keep-files` 仅停进程。收尾直接执行 `shutdown`，切勿提前手动 `rm -r /tmp/.sydb`。
 - `reboot [--wait-ready 60] [--power-cmd CMD] [--idle-timeout 1800]`：直连执行重启（传 `--power-cmd` 走外部复位命令；否则 boardd 可达时发 `sync`+`reboot`，不可达时走 Telnet），等待旧端口断开并确认 `new_pid != old_pid` 后刷新本地 state。
 - `lease <status|acquire|renew|release> [--owner STR] [--id STR] [--note STR] [--ttl-ms 60000]`：纯内存态租约；有效期内阻止空闲自退，冲突时返回 `EBUSY` 与当前持有者信息。`boardd` 重启自动清空。
@@ -20,9 +22,9 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 ### 文件、检索与追踪
 - `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要。不存在的路径仍返回退出码 `0`，判存在性须检查返回 JSON 的 `exists` 字段。
 - `ls <path> [--depth 1] [--glob PAT]`：递归列出目录项。
-- `read <path> [--offset N] [--len N] [--start-line N] [--end-line N] [--tail N] [--max-bytes 262144]`：默认输出原始字节，`--json` 时按 UTF-8 替换解码。
+- `read <path> [--offset N] [--len N] [--start-line N] [--end-line N] [--head N] [--tail N] [--max-bytes 262144]`：默认输出原始字节，`--json` 时按 UTF-8 替换解码。`--head N` 与 `--tail`/`--start-line`/`--end-line` 互斥。
 - `read <path> --follow [--interval 0.5] [--cursor FILE] [--max-polls 0] [--max-bytes 262144]`：基于 `stat`+`read` 与头部 SHA-256 指纹增量续读，自动检测日志截断/轮转并重置游标；直连运行，支持 `Ctrl-C` 退出。
-- `grep <pattern> <path> [-i] [-C N] [--max-matches 200] [--glob PAT]`：板端检索，支持单文件与递归目录。
+- `grep <pattern> <path> [-i] [-C N] [--max-matches 200] [--glob PAT]`：板端字面子串检索（不支持 `-E` 或正则），支持单文件与递归目录。
 - `write <path> [--data STR] [--from-file FILE] [--mode OCT] [--append] [--no-atomic]`：默认使用带线程安全唯一后缀的临时文件原子替换。
 - `patch <path> --old STR --new STR [--all]`：精准替换文本，未命中返回非零错误。
 - `rm <path...> [-r]`、`mkdir <path...> [--mode 0755]`（默认递归创建父目录，等价 `mkdir -p`，支持一次传入多个路径）、`mv <src> <dst>`、`chmod <oct_mode> <path>`。
@@ -51,6 +53,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `kill <pid> [--signal 15] [--match STR] [--pgroup]`（及 `proc kill`）：杀进程优先用此命令，避免混用 Linux `kill -9` 与 SylixOS `ttinyShell` `kill -n <sig>`。传 `--match` 时校验 `/proc/<pid>/cmdline` 子串匹配后才发送信号并返回匹配到的 `cmd`；传 `--pgroup` 时按进程组发信号并拒绝命中 `boardd` 所在进程组；拒绝杀 `boardd` 自身。SylixOS 信号号：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），仅放行 `0, SIGHUP(1), SIGINT(2), SIGKILL(9), SIGTERM(15), SIGUSR1(30), SIGUSR2(31)`。
 
 ### 串口代理
+无需 `--board`，`hostd` 运行时直接调用 `send`/`tail` 会自动 attach（也可传 `--direct` 绕过 `hostd` 临时直连）。
 - `serial attach <host:port>`：在 `hostd` 中建立常驻 Telnet 串口监听与 256 KiB 环形缓冲，断线自动重连并重置 IAC 状态机。
 - `serial send <host:port> [text] [--wait "#"] [--timeout 3.0] [--raw]`：默认将 `\r\n` / `\r` 规范化为 `\n`。
 - `serial tail <host:port> [--lines 50] [--raw]`

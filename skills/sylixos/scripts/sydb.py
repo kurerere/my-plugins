@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import ftplib
 import json
 import os
 import signal
@@ -36,8 +37,76 @@ from sydb_lib.observe import (
     sys_lsof,
     sys_ps,
 )
-from sydb_lib.protocol import SydbError
+from sydb_lib.protocol import ProtocolError, SydbError
 from sydb_lib.serial_proxy import SerialHub
+
+_GLOBAL_VALUE_OPTS = frozenset({"--board", "--token", "--arch", "--workspace"})
+_GLOBAL_FLAG_OPTS = frozenset({"--direct", "--json"})
+_SUBCMD_VALUE_OPTS = frozenset({
+    "--port", "--owner", "--id", "--note", "--ttl-ms", "--idle-timeout", "--wait-ready",
+    "--power-cmd", "--pid", "--grep", "--out", "--log", "-L", "-R", "--depth", "--glob",
+    "--offset", "--len", "--start-line", "--end-line", "--tail", "--head", "--max-bytes",
+    "--interval", "--cursor", "--max-polls", "--context", "-C", "--max-matches", "--data",
+    "--from-file", "--mode", "--old", "--new", "--cwd", "--env", "--timeout", "--stack-size",
+    "--lines", "--wait", "--signal", "--match", "--elf", "--exec", "--break", "--eval",
+    "--sysroot", "--max-frames", "--ko", "--module", "--top", "--name", "--addr", "--since",
+})
+
+
+def _hoist_global_opts(argv: list[str]) -> list[str]:
+    hoisted: list[str] = []
+    rest: list[str] = []
+    cmd = ""
+    subcmd = ""
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            rest.extend(argv[i:])
+            break
+        if cmd == "exec" or (cmd == "proc" and subcmd == "spawn"):
+            if not tok.startswith("-"):
+                rest.extend(argv[i:])
+                break
+        if tok in _GLOBAL_FLAG_OPTS:
+            hoisted.append(tok)
+            i += 1
+            continue
+        if tok in _GLOBAL_VALUE_OPTS:
+            if i + 1 < n:
+                hoisted.append(tok)
+                hoisted.append(argv[i + 1])
+                i += 2
+                continue
+            rest.append(tok)
+            i += 1
+            continue
+        eq_name = tok.split("=", 1)[0] if "=" in tok else ""
+        if eq_name in _GLOBAL_VALUE_OPTS:
+            hoisted.append(tok)
+            i += 1
+            continue
+        if tok in _SUBCMD_VALUE_OPTS:
+            rest.append(tok)
+            if i + 1 < n:
+                rest.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if eq_name in _SUBCMD_VALUE_OPTS:
+            rest.append(tok)
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            if not cmd:
+                cmd = tok
+            elif not subcmd:
+                subcmd = tok
+        rest.append(tok)
+        i += 1
+    return hoisted + rest
 
 
 def _emit(data, as_json: bool) -> None:
@@ -222,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--len", type=int, dest="length")
     p_read.add_argument("--start-line", type=int)
     p_read.add_argument("--end-line", type=int)
+    p_read.add_argument("--head", type=int)
     p_read.add_argument("--tail", type=int)
     p_read.add_argument("--max-bytes", type=int, default=262144)
     p_read.add_argument("--follow", action="store_true")
@@ -399,7 +469,7 @@ def _dispatch(args) -> int:
             _emit(r, args.json)
             return 0 if r.get("ok") else 1
         if args.ser_cmd == "tail":
-            if daemon_running():
+            if not args.direct and daemon_running():
                 r = daemon_call({"action": "serial_tail", "target": args.target, "lines": args.lines, "clean": not args.raw})
                 if not r.get("ok"):
                     _emit(r, args.json)
@@ -411,7 +481,7 @@ def _dispatch(args) -> int:
                 _emit({"ok": True, "data": out} if args.json else out, args.json)
             return 0
         if args.ser_cmd == "send":
-            if daemon_running():
+            if not args.direct and daemon_running():
                 r = daemon_call({
                     "action": "serial_send",
                     "target": args.target,
@@ -704,13 +774,22 @@ def _dispatch(args) -> int:
             except KeyboardInterrupt:
                 return 0
             return 0
+        start_line = args.start_line
+        end_line = args.end_line
+        if args.head is not None:
+            if args.head <= 0:
+                raise ValueError("--head must be > 0")
+            if args.tail is not None or start_line is not None or end_line is not None:
+                raise ValueError("--head cannot be combined with --tail, --start-line, or --end-line")
+            start_line = 1
+            end_line = args.head
         res = call_board(
             "read_file",
             path=target,
             offset=args.offset,
             length=args.length,
-            start_line=args.start_line,
-            end_line=args.end_line,
+            start_line=start_line,
+            end_line=end_line,
             tail_lines=args.tail,
             max_bytes=args.max_bytes,
         )
@@ -904,8 +983,9 @@ def _dispatch(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_hoist_global_opts(raw_argv))
     try:
         return _dispatch(args)
     except SydbError as exc:
@@ -914,7 +994,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"sydb error {exc.code}: {exc.message}", file=sys.stderr)
         return 1
-    except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
+    except (TimeoutError, OSError, RuntimeError, ValueError, ftplib.Error, ProtocolError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         else:

@@ -43,6 +43,7 @@ python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shutdown
   - 默认端口 `23987` 若被旧进程或孤儿进程占用，直接显式传 `--port <空闲端口>`。
   - **`board_probe.ko` 与临时资源生命周期**：`boardd` 支持 `--idle-timeout`（默认 `1800s`）空闲自退并自动卸载 `board_probe.ko`、清理托管工作区 `/tmp/sydb` 与 `/tmp/.sydb`；有效 `lease` 期内阻止空闲自退。任务结束仍建议主动执行 `shutdown`（仅保留现场时传 `--keep-files`）与 `daemon stop`。手动卸载 `kprobe` 前确保无打开 `/dev/board_probe` 的操作。
   - **SylixOS 信号差异**：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），勿按 Linux 编号传 `10`/`12`。
+  - **高频防坑**：`stat` 查不存在路径仍返回退出码 `0`（须检查 `exists` 字段）；`mkdir` 默认递归且支持多路径；杀进程优先 `sydb kill`（避免记错 `ttinyShell` `kill -n` 语法）；收尾直接 `shutdown`（勿提前手动 `rm -r /tmp/.sydb`）。
 
 ## 备用路径：`telnet_runner.py` 与 `ftp_client.py`
 

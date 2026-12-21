@@ -103,11 +103,24 @@ class BoardClient:
         assert self.sock is not None
         return self.sock
 
-    def _call(self, op: int, payload: bytes = b"") -> list[tuple[int, bytes]]:
+    def _call(self, op: int, payload: bytes = b"", timeout: float | None = None) -> list[tuple[int, bytes]]:
         sock = self._ensure_sock()
         seq = self._next_seq()
-        proto.send_frame(sock, op, seq, payload)
-        rop, flags, _, rpayload = proto.recv_frame(sock)
+        restore = False
+        if timeout is not None:
+            eff = max(self.timeout, float(timeout))
+            if eff != self.timeout:
+                sock.settimeout(eff)
+                restore = True
+        try:
+            proto.send_frame(sock, op, seq, payload)
+            rop, flags, _, rpayload = proto.recv_frame(sock)
+        finally:
+            if restore and self.sock is sock:
+                try:
+                    sock.settimeout(self.timeout)
+                except OSError:
+                    pass
         items = proto.decode_tlv(rpayload)
         if flags & proto.FLAG_ERROR:
             code = proto.tlv_get_i32(items, proto.TAG_STATUS, -1)
@@ -393,10 +406,23 @@ class BoardClient:
             "elapsed_us": proto.tlv_get_u64(items, proto.TAG_ELAPSED_US),
         }
 
-    def mkdir(self, path: str, mode: int = 0o755) -> dict:
-        p = proto.tlv_str(proto.TAG_PATH, path) + proto.tlv_u32(proto.TAG_MODE, mode)
-        self._call(proto.OP_MKDIR, p)
-        return {"ok": True}
+    def mkdir(self, path: str | list[str] = "", mode: int = 0o755, paths: list[str] | None = None) -> dict:
+        if paths is not None:
+            targets = list(paths)
+        elif isinstance(path, (list, tuple)):
+            targets = list(path)
+        elif path:
+            targets = [path]
+        else:
+            targets = []
+        if not targets:
+            raise ValueError("missing path")
+        p = bytearray()
+        for t in targets:
+            p += proto.tlv_str(proto.TAG_PATH, t)
+        p += proto.tlv_u32(proto.TAG_MODE, mode)
+        items = self._call(proto.OP_MKDIR, bytes(p))
+        return {"ok": True, "count": proto.tlv_get_u32(items, proto.TAG_COUNT, len(targets))}
 
     def mv(self, src: str, dst: str) -> dict:
         p = proto.tlv_str(proto.TAG_PATH, src) + proto.tlv_str(proto.TAG_DST_PATH, dst)
@@ -645,7 +671,7 @@ class BoardClient:
             p += proto.tlv_raw(proto.TAG_STDIN, stdin_data)
         p += proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
         self._add_filter(p, grep, ignore_case, head_lines, tail_lines, max_bytes)
-        items = self._call(proto.OP_EXEC, bytes(p))
+        items = self._call(proto.OP_EXEC, bytes(p), timeout=max(self.timeout, timeout_ms / 1000.0 + 10.0))
         return {
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
             "exit_code": proto.tlv_get_i32(items, proto.TAG_EXIT_CODE),
@@ -672,7 +698,7 @@ class BoardClient:
         p += proto.tlv_str(proto.TAG_CMD, cmd)
         p += proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
         self._add_filter(p, grep, ignore_case, head_lines, tail_lines, max_bytes)
-        items = self._call(proto.OP_SHELL, bytes(p))
+        items = self._call(proto.OP_SHELL, bytes(p), timeout=max(self.timeout, timeout_ms / 1000.0 + 10.0))
         return {
             "exit_code": proto.tlv_get_i32(items, proto.TAG_EXIT_CODE),
             "timed_out": bool(proto.tlv_get_u8(items, proto.TAG_TIMED_OUT)),

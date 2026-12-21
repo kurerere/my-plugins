@@ -216,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("-r", "--recursive", action="store_true")
 
     p_mkdir = sub.add_parser("mkdir")
-    p_mkdir.add_argument("path")
+    p_mkdir.add_argument("paths", nargs="+")
     p_mkdir.add_argument("--mode", default="0755")
 
     p_mv = sub.add_parser("mv")
@@ -354,9 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
+def _dispatch(args) -> int:
 
     if args.cmd == "daemon":
         if args.dm_cmd == "_serve":
@@ -557,7 +555,7 @@ def main() -> int:
                     "method": method,
                     "kwargs": rpc_kw,
                 },
-                timeout=max(10.0, float(kwargs.get("timeout_ms", 10000)) / 1000.0 + 5.0),
+                timeout=max(30.0, float(kwargs.get("timeout_ms", 10000)) / 1000.0 + 15.0),
             )
             if not r.get("ok"):
                 if "code" in r:
@@ -731,10 +729,10 @@ def main() -> int:
         _emit(call_board("rm", paths=[rpath(p) for p in args.paths], recursive=args.recursive), args.json)
         return 0
     if args.cmd == "mkdir":
-        target = rpath(args.path)
+        targets = [rpath(p) for p in args.paths]
         if args.workspace:
             call_board("ws_create", ws_id=args.workspace)
-        _emit(call_board("mkdir", path=target, mode=int(args.mode, 8)), args.json)
+        _emit(call_board("mkdir", paths=targets, mode=int(args.mode, 8)), args.json)
         return 0
     if args.cmd == "mv":
         _emit(call_board("mv", src=rpath(args.src), dst=rpath(args.dst)), args.json)
@@ -905,6 +903,27 @@ def main() -> int:
                 return 0
 
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _dispatch(args)
+    except SydbError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "code": exc.code, "error": exc.message}, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"sydb error {exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

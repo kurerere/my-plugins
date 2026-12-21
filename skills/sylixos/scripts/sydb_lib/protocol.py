@@ -210,6 +210,10 @@ TAG_FWD_RX_BYTES = 0x00A5
 TAG_FWD_TX_BYTES = 0x00A6
 
 
+class ProtocolError(ValueError):
+    pass
+
+
 class SydbError(RuntimeError):
     def __init__(self, code: int, message: str):
         super().__init__(f"sydb error {code}: {message}")
@@ -253,11 +257,11 @@ def decode_tlv(data: bytes) -> list[tuple[int, bytes]]:
         tag, vlen = struct.unpack_from(">HI", data, off)
         off += 6
         if off + vlen > total:
-            raise ValueError("truncated TLV payload")
+            raise ProtocolError("truncated TLV payload")
         out.append((tag, data[off:off + vlen]))
         off += vlen
     if off != total:
-        raise ValueError("trailing TLV bytes")
+        raise ProtocolError("trailing TLV bytes")
     return out
 
 
@@ -325,7 +329,7 @@ def recv_frame(sock: socket.socket) -> tuple[int, int, int, bytes]:
     raw = recv_exact(sock, HEADER_LEN)
     magic, ver, op, flags, seq, length = struct.unpack(">4sBBHII", raw)
     if magic != MAGIC or ver != VERSION or length > MAX_FRAME_LEN:
-        raise ValueError(f"invalid frame header: magic={magic!r} ver={ver} len={length}")
+        raise ProtocolError(f"invalid frame header: magic={magic!r} ver={ver} len={length}")
     payload = recv_exact(sock, length) if length > 0 else b""
     return op, flags, seq, payload
 

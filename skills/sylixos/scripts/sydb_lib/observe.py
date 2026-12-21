@@ -234,6 +234,10 @@ def parse_proc_cmdline(text: str) -> str:
     return text.replace("\x00", " ").strip()
 
 
+def _norm_key(k: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+
+
 def parse_proc_state(text: str) -> dict:
     info: dict = {}
     for line in text.splitlines():
@@ -243,18 +247,18 @@ def parse_proc_state(text: str) -> dict:
         pairs = re.findall(r"([A-Za-z0-9_]+)\s*[:=]\s*([^\s:=]+)", s)
         if pairs and re.sub(r"([A-Za-z0-9_]+)\s*[:=]\s*([^\s:=]+)", "", s).strip() == "":
             for k, v in pairs:
-                key = re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+                key = _norm_key(k)
                 if key:
                     info[key] = v.strip()
             continue
         if ":" in s:
             k, v = s.split(":", 1)
-            key = re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+            key = _norm_key(k)
             if key:
                 info[key] = v.strip()
         elif "=" in s:
             k, v = s.split("=", 1)
-            key = re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+            key = _norm_key(k)
             if key:
                 info[key] = v.strip()
     return info
@@ -342,7 +346,7 @@ def parse_proc_mem(text: str) -> dict:
         if not s or ":" not in s:
             continue
         k, v = s.split(":", 1)
-        key = re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+        key = _norm_key(k)
         if not key:
             continue
         m = re.match(r"^(\d+)\s*(?:bytes?|b)?$", v.strip(), re.IGNORECASE)
@@ -529,7 +533,7 @@ def collect_snapshot(
         "items": [],
     }
 
-    def record_json(name: str, rel_file: str, fn) -> None:
+    def _record_item(name: str, rel_file: str, fn) -> None:
         item_meta = {
             "name": name,
             "file": rel_file,
@@ -540,36 +544,28 @@ def collect_snapshot(
             "error": "",
         }
         try:
-            obj = _redact_obj(fn(), secret_token=secret_token)
-            raw = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+            raw, remote_truncated = fn()
             wr = _write_bounded_bytes(root / rel_file, raw, item_max_bytes)
+            if remote_truncated:
+                wr["truncated"] = True
             item_meta.update(wr)
             item_meta["ok"] = True
         except Exception as exc:
             item_meta["error"] = _redact_text(str(exc), secret_token=secret_token)
         manifest["items"].append(item_meta)
 
+    def record_json(name: str, rel_file: str, fn) -> None:
+        def _run() -> tuple[bytes, bool]:
+            obj = _redact_obj(fn(), secret_token=secret_token)
+            return json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"), False
+        _record_item(name, rel_file, _run)
+
     def record_text(name: str, rel_file: str, fn) -> None:
-        item_meta = {
-            "name": name,
-            "file": rel_file,
-            "ok": False,
-            "bytes": 0,
-            "max_bytes": item_max_bytes,
-            "truncated": False,
-            "error": "",
-        }
-        try:
+        def _run() -> tuple[bytes, bool]:
             text, remote_truncated = fn()
             redacted = _redact_text(text, secret_token=secret_token)
-            raw = redacted.encode("utf-8", errors="replace")
-            wr = _write_bounded_bytes(root / rel_file, raw, item_max_bytes)
-            wr["truncated"] = bool(wr["truncated"] or remote_truncated)
-            item_meta.update(wr)
-            item_meta["ok"] = True
-        except Exception as exc:
-            item_meta["error"] = _redact_text(str(exc), secret_token=secret_token)
-        manifest["items"].append(item_meta)
+            return redacted.encode("utf-8", errors="replace"), bool(remote_truncated)
+        _record_item(name, rel_file, _run)
 
     try:
         manifest["board_info"] = _redact_obj(client.ping(), secret_token=secret_token)
@@ -917,14 +913,18 @@ def read_follow_step(
     rotation_reason = ""
     head_cache: bytes | None = None
 
+    def _to_bytes(raw) -> bytes:
+        return bytes(raw) if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")
+
+    def _read_head() -> bytes:
+        hres = client.read_file(path, offset=0, length=min(size, head_bytes), max_bytes=head_bytes)
+        return _to_bytes(hres.get("data", b""))
+
     if (prev_offset > 0 and size < prev_offset) or (prev_head_len > 0 and size < prev_head_len):
         rotated = True
         rotation_reason = "size_shrank"
     elif prev_head_len > 0 and prev_head_sha and size >= prev_head_len:
-        hres = client.read_file(path, offset=0, length=min(size, head_bytes), max_bytes=head_bytes)
-        hraw = hres.get("data", b"")
-        head_cache = hraw if isinstance(hraw, (bytes, bytearray)) else str(hraw).encode("utf-8")
-        head_cache = bytes(head_cache)
+        head_cache = _read_head()
         _, check_sha = compute_head_fingerprint(head_cache, prev_head_len)
         if check_sha != prev_head_sha:
             rotated = True
@@ -948,10 +948,7 @@ def read_follow_step(
             head_sha = ""
         elif head_len == 0:
             if head_cache is None:
-                hres = client.read_file(path, offset=0, length=min(size, head_bytes), max_bytes=head_bytes)
-                hraw = hres.get("data", b"")
-                head_cache = hraw if isinstance(hraw, (bytes, bytearray)) else str(hraw).encode("utf-8")
-                head_cache = bytes(head_cache)
+                head_cache = _read_head()
             head_len, head_sha = compute_head_fingerprint(head_cache, head_bytes)
         new_cur = make_follow_cursor(
             path,
@@ -977,8 +974,7 @@ def read_follow_step(
 
     to_read = min(avail, max_bytes)
     res = client.read_file(path, offset=offset, length=to_read, max_bytes=max_bytes)
-    raw = res.get("data", b"")
-    chunk = bytes(raw) if isinstance(raw, (bytes, bytearray)) else str(raw).encode("utf-8")
+    chunk = _to_bytes(res.get("data", b""))
     new_offset = offset + len(chunk)
 
     if offset == 0:
@@ -988,10 +984,7 @@ def read_follow_step(
             head_len, head_sha = compute_head_fingerprint(chunk, head_bytes)
     elif head_len < min(size, head_bytes):
         if head_cache is None:
-            hres = client.read_file(path, offset=0, length=min(size, head_bytes), max_bytes=head_bytes)
-            hraw = hres.get("data", b"")
-            head_cache = hraw if isinstance(hraw, (bytes, bytearray)) else str(hraw).encode("utf-8")
-            head_cache = bytes(head_cache)
+            head_cache = _read_head()
         if head_cache:
             head_len, head_sha = compute_head_fingerprint(head_cache, head_bytes)
 

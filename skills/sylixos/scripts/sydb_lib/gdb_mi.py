@@ -26,7 +26,17 @@ def default_sysroot_for_arch(arch: str = "arm64") -> str:
     if env_sr:
         return env_sr
     sub = "X86_64" if arch == "x86_64" else "ARM64_GENERIC"
-    return f"/home/wangjijie/workspace/.realevo/arch/{sub}/rootfs"
+    realevo_arch = os.environ.get("REALEVO_ARCH", "")
+    if realevo_arch:
+        return f"{realevo_arch}/{sub}/rootfs"
+    candidates = [
+        Path(__file__).resolve().parents[2].parent / ".realevo" / "arch" / sub / "rootfs",
+        Path.home() / "workspace" / ".realevo" / "arch" / sub / "rootfs",
+    ]
+    for path in candidates:
+        if path.is_dir():
+            return str(path)
+    return ""
 
 
 DEFAULT_GDB = default_gdb_for_arch("arm64")
@@ -77,24 +87,34 @@ def _validate_shell_arg(text: str, label: str) -> str:
     return shlex.quote(text)
 
 
+def _skip_mi_string(text: str, i: int) -> int:
+    i += 1
+    n = len(text)
+    esc = False
+    while i < n:
+        c = text[i]
+        if esc:
+            esc = False
+        elif c == "\\":
+            esc = True
+        elif c == '"':
+            return i + 1
+        i += 1
+    return i
+
+
 def _split_mi_objects(text: str) -> list[str]:
     objs: list[str] = []
     depth = 0
-    in_str = False
-    esc = False
     start = -1
-    for i, ch in enumerate(text):
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if ch == '"':
-            in_str = True
-        elif ch == "{":
+            i = _skip_mi_string(text, i)
+            continue
+        if ch == "{":
             if depth == 0:
                 start = i + 1
             depth += 1
@@ -103,6 +123,7 @@ def _split_mi_objects(text: str) -> list[str]:
             if depth == 0 and start >= 0:
                 objs.append(text[start:i])
                 start = -1
+        i += 1
     return objs
 
 
@@ -115,18 +136,7 @@ def _parse_mi_kv_strings(body: str) -> dict[str, str]:
         ch = body[i]
         if depth > 0:
             if ch == '"':
-                i += 1
-                esc = False
-                while i < n:
-                    c = body[i]
-                    if esc:
-                        esc = False
-                    elif c == "\\":
-                        esc = True
-                    elif c == '"':
-                        i += 1
-                        break
-                    i += 1
+                i = _skip_mi_string(body, i)
                 continue
             if ch in "{[":
                 depth += 1
@@ -189,26 +199,18 @@ def parse_mi_threads(raw: str) -> list[dict]:
         return threads
     i = tm.end()
     depth = 1
-    in_str = False
-    esc = False
-    while i < len(raw) and depth > 0:
+    n = len(raw)
+    while i < n and depth > 0:
         ch = raw[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if depth == 0:
-                    break
+        if ch == '"':
+            i = _skip_mi_string(raw, i)
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                break
         i += 1
     body = raw[tm.end():i]
     for obj in _split_mi_objects(body):
@@ -287,7 +289,6 @@ def _collect_all_threads_bt(sess: "GdbMiSession", threads: list[dict], max_frame
 class GdbMiSession:
     def __init__(self, gdb_path: str = DEFAULT_GDB, sysroot: str = DEFAULT_SYSROOT):
         self.gdb_path = gdb_path
-        self.sysroot = sysroot
         self._proc: subprocess.Popen | None = None
         self._rx_buf = bytearray()
 
@@ -452,9 +453,7 @@ def gdb_inspect(
             sess.cmd("-gdb-set remotetimeout 5")
             st, lines = sess.cmd(f"-target-select remote {client.host}:{use_port}", timeout=timeout)
             if st not in ("connected", "done"):
-                if any(l.startswith("*stopped") or l.startswith("^connected") or l.startswith("=thread-created") for l in lines):
-                    pass
-                else:
+                if not any(l.startswith("*stopped") or l.startswith("^connected") or l.startswith("=thread-created") for l in lines):
                     raise RuntimeError(f"target-select failed: {lines[-4:]}")
             sess._drain(0.3)
 

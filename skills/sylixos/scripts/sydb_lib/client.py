@@ -9,6 +9,7 @@ from pathlib import Path
 from . import protocol as proto
 from .bootstrap import (
     DEFAULT_PORT,
+    DEFAULT_REMOTE_DIR,
     clear_board_state,
     ensure_boardd,
     load_board_state,
@@ -62,6 +63,21 @@ def parse_size_bytes(val: int | str | None) -> int:
 
 def caps_names(caps: int) -> list[str]:
     return [name for bit, name in _CAP_TABLE if caps & bit]
+
+
+def _encode_proc_argv(argv: list[str], cwd: str, env: list[str] | None, stack_size: int | str) -> tuple[bytearray, int]:
+    stk = parse_size_bytes(stack_size)
+    if stk > 0xFFFFFFFF:
+        raise ValueError(f"stack_size out of range: {stack_size!r}")
+    p = bytearray()
+    p += proto.tlv_str(proto.TAG_PATH, argv[0])
+    for a in argv:
+        p += proto.tlv_str(proto.TAG_ARG, a)
+    for e in (env or []):
+        p += proto.tlv_str(proto.TAG_ENV, e)
+    if cwd:
+        p += proto.tlv_str(proto.TAG_CWD, cwd)
+    return p, stk
 
 
 class BoardClient:
@@ -138,6 +154,16 @@ class BoardClient:
             self.connect()
         assert self.sock is not None
         return self.sock
+
+    def _recv_tlv(self, sock: socket.socket, fallback_prefix: str) -> list[tuple[int, bytes]]:
+        rop, flags, _, rpayload = proto.recv_frame(sock)
+        items = proto.decode_tlv(rpayload)
+        if flags & proto.FLAG_ERROR:
+            raise proto.SydbError(
+                proto.tlv_get_i32(items, proto.TAG_STATUS, -1),
+                proto.tlv_get_str(items, proto.TAG_ERRMSG, f"{fallback_prefix} (0x{rop:02x})"),
+            )
+        return items
 
     def _call(self, op: int, payload: bytes = b"", timeout: float | None = None) -> list[tuple[int, bytes]]:
         sock = self._ensure_sock()
@@ -479,9 +505,10 @@ class BoardClient:
         want_sha256: bool = False,
     ) -> dict:
         lp = Path(local_path)
-        size = lp.stat().st_size
+        st = lp.stat()
+        size = st.st_size
         if mode is None:
-            mode = lp.stat().st_mode & 0o777
+            mode = st.st_mode & 0o777
         sock = self._ensure_sock()
         seq = self._next_seq()
         p = bytearray()
@@ -497,13 +524,7 @@ class BoardClient:
                 if not chunk:
                     break
                 proto.send_frame(sock, proto.OP_DATA, seq, chunk)
-        rop, flags, _, rpayload = proto.recv_frame(sock)
-        items = proto.decode_tlv(rpayload)
-        if flags & proto.FLAG_ERROR:
-            raise proto.SydbError(
-                proto.tlv_get_i32(items, proto.TAG_STATUS, -1),
-                proto.tlv_get_str(items, proto.TAG_ERRMSG, f"put failed (0x{rop:02x})"),
-            )
+        items = self._recv_tlv(sock, "put failed")
         res = {
             "size": proto.tlv_get_u64(items, proto.TAG_SIZE),
             "crc32": f"{proto.tlv_get_u32(items, proto.TAG_CRC32):08x}",
@@ -532,13 +553,7 @@ class BoardClient:
         p += proto.tlv_u8(proto.TAG_WANT_SHA256, 1 if want_sha256 else 0)
         proto.send_frame(sock, proto.OP_GET_FILE, seq, bytes(p))
 
-        rop, flags, _, mpayload = proto.recv_frame(sock)
-        mitems = proto.decode_tlv(mpayload)
-        if flags & proto.FLAG_ERROR:
-            raise proto.SydbError(
-                proto.tlv_get_i32(mitems, proto.TAG_STATUS, -1),
-                proto.tlv_get_str(mitems, proto.TAG_ERRMSG, f"get failed (0x{rop:02x})"),
-            )
+        mitems = self._recv_tlv(sock, "get failed")
         expected = proto.tlv_get_u64(mitems, proto.TAG_SIZE)
         lp = Path(local_path)
         lp.parent.mkdir(parents=True, exist_ok=True)
@@ -550,13 +565,7 @@ class BoardClient:
                     raise proto.SydbError(-1, "unexpected stream frame during get")
                 f.write(dpayload)
                 got += len(dpayload)
-        top, tflags, _, tpayload = proto.recv_frame(sock)
-        titems = proto.decode_tlv(tpayload)
-        if tflags & proto.FLAG_ERROR:
-            raise proto.SydbError(
-                proto.tlv_get_i32(titems, proto.TAG_STATUS, -1),
-                proto.tlv_get_str(titems, proto.TAG_ERRMSG, f"get tail failed (0x{top:02x})"),
-            )
+        titems = self._recv_tlv(sock, "get tail failed")
         res = {
             "size": proto.tlv_get_u64(titems, proto.TAG_SIZE),
             "crc32": f"{proto.tlv_get_u32(titems, proto.TAG_CRC32):08x}",
@@ -651,13 +660,7 @@ class BoardClient:
                     flush_chunk(False)
         flush_chunk(True)
 
-        rop, flags, _, rpayload = proto.recv_frame(sock)
-        items = proto.decode_tlv(rpayload)
-        if flags & proto.FLAG_ERROR:
-            raise proto.SydbError(
-                proto.tlv_get_i32(items, proto.TAG_STATUS, -1),
-                proto.tlv_get_str(items, proto.TAG_ERRMSG, f"bundle failed (0x{rop:02x})"),
-            )
+        items = self._recv_tlv(sock, "bundle failed")
         uploaded = proto.tlv_get_u32(items, proto.TAG_COUNT)
         return {
             "total": len(files),
@@ -696,17 +699,7 @@ class BoardClient:
     ) -> dict:
         if not argv:
             raise ValueError("empty command")
-        stk = parse_size_bytes(stack_size)
-        if stk > 0xFFFFFFFF:
-            raise ValueError(f"stack_size out of range: {stack_size!r}")
-        p = bytearray()
-        p += proto.tlv_str(proto.TAG_PATH, argv[0])
-        for a in argv:
-            p += proto.tlv_str(proto.TAG_ARG, a)
-        for e in (env or []):
-            p += proto.tlv_str(proto.TAG_ENV, e)
-        if cwd:
-            p += proto.tlv_str(proto.TAG_CWD, cwd)
+        p, stk = _encode_proc_argv(argv, cwd, env, stack_size)
         if stdin_data:
             p += proto.tlv_raw(proto.TAG_STDIN, stdin_data)
         p += proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
@@ -759,17 +752,7 @@ class BoardClient:
         log_path: str = "",
         stack_size: int | str = 0,
     ) -> dict:
-        stk = parse_size_bytes(stack_size)
-        if stk > 0xFFFFFFFF:
-            raise ValueError(f"stack_size out of range: {stack_size!r}")
-        p = bytearray()
-        p += proto.tlv_str(proto.TAG_PATH, argv[0])
-        for a in argv:
-            p += proto.tlv_str(proto.TAG_ARG, a)
-        for e in (env or []):
-            p += proto.tlv_str(proto.TAG_ENV, e)
-        if cwd:
-            p += proto.tlv_str(proto.TAG_CWD, cwd)
+        p, stk = _encode_proc_argv(argv, cwd, env, stack_size)
         if log_path:
             p += proto.tlv_str(proto.TAG_LOG_PATH, log_path)
         if stk > 0:
@@ -810,9 +793,9 @@ class BoardClient:
             res["killed_count"] = proto.tlv_get_u32(items, proto.TAG_COUNT, 1)
         return res
 
-    def kprobe_load(self, local_ko: str | Path | None = None, remote_ko: str = "/tmp/.sydb/board_probe.ko") -> dict:
+    def kprobe_load(self, local_ko: str | Path | None = None, remote_ko: str = f"{DEFAULT_REMOTE_DIR}/board_probe.ko") -> dict:
         info = self.ping()
-        if info.get("caps", 0) & 1:
+        if info.get("caps", 0) & proto.CAP_KPROBE:
             return {"loaded": True, "already_loaded": True, "arch": info.get("arch", ""), "caps": info["caps"]}
         arch = self.arch or info.get("arch", "arm64")
         ko_path = Path(local_ko) if local_ko else repo_default_kprobe(arch)
@@ -821,7 +804,7 @@ class BoardClient:
         self.put_file(ko_path, remote_ko, mode=0o644)
         res = self.shell_cmd(f"insmod {remote_ko}", timeout_ms=5000)
         info2 = self.ping()
-        loaded = bool(info2.get("caps", 0) & 1)
+        loaded = bool(info2.get("caps", 0) & proto.CAP_KPROBE)
         if not loaded:
             raise RuntimeError(f"insmod failed rc={res.get('exit_code')}: {res.get('stdout', '')}{res.get('stderr', '')}")
         return {
@@ -835,11 +818,11 @@ class BoardClient:
 
     def kprobe_unload(self, module_name: str = "board_probe.ko") -> dict:
         info = self.ping()
-        if (info.get("caps", 0) & 1) == 0:
+        if (info.get("caps", 0) & proto.CAP_KPROBE) == 0:
             return {"unloaded": True, "already_unloaded": True, "caps": info.get("caps", 0)}
         res = self.shell_cmd(f"rmmod {module_name}", timeout_ms=5000)
         info2 = self.ping()
-        if info2.get("caps", 0) & 1:
+        if info2.get("caps", 0) & proto.CAP_KPROBE:
             raise RuntimeError(f"rmmod failed rc={res.get('exit_code')}: {res.get('stdout', '')}{res.get('stderr', '')}")
         return {
             "unloaded": True,

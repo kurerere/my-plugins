@@ -16,8 +16,9 @@ OPT_SGA = 3
 
 
 class TelnetFilter:
-    def __init__(self, send_cb=None):
+    def __init__(self, send_cb=None, refuse_all: bool = False):
         self._send_cb = send_cb
+        self._refuse_all = refuse_all
         self._state = 0
         self._cmd = 0
 
@@ -53,8 +54,6 @@ class TelnetFilter:
             elif self._state == 4:
                 if b == SE:
                     self._state = 0
-                elif b == IAC:
-                    self._state = 3
                 else:
                     self._state = 3
         return bytes(out)
@@ -63,12 +62,12 @@ class TelnetFilter:
         if self._send_cb is None:
             return
         if cmd == WILL:
-            if opt in (OPT_BINARY, OPT_ECHO, OPT_SGA):
+            if not self._refuse_all and opt in (OPT_BINARY, OPT_ECHO, OPT_SGA):
                 self._send_cb(bytes([IAC, DO, opt]))
             else:
                 self._send_cb(bytes([IAC, DONT, opt]))
         elif cmd == DO:
-            if opt in (OPT_BINARY, OPT_SGA):
+            if not self._refuse_all and opt in (OPT_BINARY, OPT_SGA):
                 self._send_cb(bytes([IAC, WILL, opt]))
             else:
                 self._send_cb(bytes([IAC, WONT, opt]))
@@ -117,12 +116,7 @@ class SerialHub:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        self._close_sock()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -158,7 +152,7 @@ class SerialHub:
                     continue
             try:
                 data = s.recv(4096)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError as exc:
                 self._last_error = str(exc)
@@ -216,20 +210,22 @@ class SerialHub:
                 raise RuntimeError("serial not connected")
             payload = (command + "\r\n").encode("utf-8")
             s.sendall(payload)
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
+
+            def _read_recent() -> str:
                 with self._buf_mu:
                     delta = self._total_bytes - start_total
                     if delta > 0:
                         take = min(delta, len(self._buf))
-                        recent = bytes(self._buf[-take:]).decode("utf-8", errors="replace")
-                    else:
-                        recent = ""
+                        return bytes(self._buf[-take:]).decode("utf-8", errors="replace") if take > 0 else ""
+                    return ""
+
+            def _format(text: str) -> str:
+                return _normalize_text(text) if clean else text
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                recent = _read_recent()
                 if wait_for and wait_for in recent:
-                    return _normalize_text(recent) if clean else recent
+                    return _format(recent)
                 time.sleep(0.05)
-            with self._buf_mu:
-                delta = self._total_bytes - start_total
-                take = min(delta, len(self._buf))
-                recent = bytes(self._buf[-take:]).decode("utf-8", errors="replace") if take > 0 else ""
-                return _normalize_text(recent) if clean else recent
+            return _format(_read_recent())

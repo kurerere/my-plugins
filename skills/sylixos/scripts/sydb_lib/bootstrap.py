@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import protocol as proto
+from .serial_proxy import TelnetFilter
 
 DEFAULT_PORT = 23987
 DEFAULT_REMOTE_DIR = "/tmp/.sydb"
@@ -19,7 +20,6 @@ DEFAULT_WS_ROOT = "/tmp/sydb"
 DEFAULT_IDLE_TIMEOUT = 1800
 WS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 STATE_DIR = Path.home() / ".cache" / "sydb" / "boards"
-SUPPORTED_ARCHES = ("arm64", "x86_64")
 
 
 def validate_ws_id(ws_id: str) -> str:
@@ -122,21 +122,63 @@ def clear_board_state(host: str) -> None:
         p.unlink()
 
 
-def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) -> dict | None:
-    try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-    except OSError:
-        return None
+def _send_with_auth(
+    host: str,
+    port: int,
+    token: str,
+    op: int,
+    payload: bytes,
+    timeout: float,
+    nodelay: bool = False,
+    check_auth_error: bool = False,
+    fixed_seq: bool = False,
+) -> tuple[int, bytes] | None:
+    sock = socket.create_connection((host, port), timeout=timeout)
     try:
         sock.settimeout(timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if nodelay:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        seq = 1
         if token:
-            proto.send_frame(sock, proto.OP_AUTH, 1, proto.tlv_str(proto.TAG_TOKEN, token))
-            _, flags, _, payload = proto.recv_frame(sock)
-            if flags & proto.FLAG_ERROR:
+            proto.send_frame(sock, proto.OP_AUTH, seq, proto.tlv_str(proto.TAG_TOKEN, token))
+            _, flags, _, _ = proto.recv_frame(sock)
+            if check_auth_error and (flags & proto.FLAG_ERROR):
                 return None
-        proto.send_frame(sock, proto.OP_PING, 2, b"")
-        _, flags, _, payload = proto.recv_frame(sock)
+            seq += 1
+        elif fixed_seq:
+            seq = 2
+        proto.send_frame(sock, op, seq, payload)
+        _, flags, _, rpayload = proto.recv_frame(sock)
+        return flags, rpayload
+    finally:
+        sock.close()
+
+
+def _resolve_board_conn(host: str, port: int, token: str, user: str, password: str) -> tuple[str, str, dict, str, int]:
+    use_user = user or os.environ.get("SYLIXOS_USER", "root")
+    use_pass = password or os.environ.get("SYLIXOS_PASSWORD", "root")
+    saved = load_board_state(host)
+    use_port = port if port else saved.get("port", DEFAULT_PORT)
+    use_token = token or (saved.get("token", "") if saved.get("port", DEFAULT_PORT) == use_port else "")
+    return use_user, use_pass, saved, use_token, use_port
+
+
+def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) -> dict | None:
+    try:
+        res = _send_with_auth(
+            host,
+            port,
+            token,
+            proto.OP_PING,
+            b"",
+            timeout=timeout,
+            nodelay=True,
+            check_auth_error=True,
+            fixed_seq=True,
+        )
+        if res is None:
+            return None
+        flags, payload = res
         if flags & proto.FLAG_ERROR:
             return None
         items = proto.decode_tlv(payload)
@@ -148,8 +190,6 @@ def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) ->
         }
     except Exception:
         return None
-    finally:
-        sock.close()
 
 
 def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_path: str, timeout: float = 10.0) -> None:
@@ -158,7 +198,7 @@ def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_pa
     try:
         ftp.login(user, password)
         ftp.voidcmd("TYPE I")
-        remote_dir = os.path.dirname(remote_path)
+        remote_dir = posixpath.dirname(remote_path)
         parts = [p for p in remote_dir.split("/") if p]
         cur = ""
         for part in parts:
@@ -168,8 +208,7 @@ def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_pa
             except ftplib.error_perm:
                 pass
         try:
-            resp = ftp.sendcmd(f"DELE {remote_path}")
-            _ = resp
+            ftp.sendcmd(f"DELE {remote_path}")
         except ftplib.error_perm:
             pass
         with local_path.open("rb") as f:
@@ -185,6 +224,9 @@ def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeo
     outputs: list[str] = []
     sock = socket.create_connection((host, 23), timeout=timeout)
     try:
+        replies: list[bytes] = []
+        flt = TelnetFilter(send_cb=replies.append, refuse_all=True)
+
         def read_until(patterns: tuple[bytes, ...], wait: float) -> bytes:
             sock.settimeout(wait)
             buf = bytearray()
@@ -192,23 +234,17 @@ def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeo
             while time.monotonic() < end:
                 try:
                     chunk = sock.recv(4096)
-                except socket.timeout:
+                except TimeoutError:
                     break
                 if not chunk:
                     break
-                i = 0
-                raw = bytes(chunk)
-                while i < len(raw):
-                    if raw[i] == 255 and i + 2 < len(raw):
-                        cmd, opt = raw[i + 1], raw[i + 2]
-                        if cmd == 251:
-                            sock.sendall(bytes([255, 254, opt]))
-                        elif cmd == 253:
-                            sock.sendall(bytes([255, 252, opt]))
-                        i += 3
-                    else:
-                        buf.append(raw[i])
-                        i += 1
+                clean = flt.feed(chunk)
+                if replies:
+                    for r in replies:
+                        sock.sendall(r)
+                    replies.clear()
+                if clean:
+                    buf.extend(clean)
                 data = bytes(buf)
                 if any(pat in data for pat in patterns):
                     return data
@@ -249,11 +285,7 @@ def ensure_boardd(
     arch: str = "",
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
 ) -> dict:
-    user = user or os.environ.get("SYLIXOS_USER", "root")
-    password = password or os.environ.get("SYLIXOS_PASSWORD", "root")
-    saved = load_board_state(host)
-    use_token = token or saved.get("token", "")
-    use_port = port if port else saved.get("port", DEFAULT_PORT)
+    user, password, saved, use_token, use_port = _resolve_board_conn(host, port, token, user, password)
     req_arch = normalize_arch(arch or os.environ.get("SYDB_ARCH", "") or saved.get("arch", ""))
     bin_path = boardd_bin or (repo_default_boardd(req_arch) if req_arch else None)
     local_sha = local_boardd_sha256(bin_path) if bin_path is not None else ""
@@ -266,19 +298,19 @@ def ensure_boardd(
     )
 
     if force or need_upgrade:
-        old_tok = token or saved.get("token", "")
-        old_port = port if port else saved.get("port", DEFAULT_PORT)
+        old_tok = use_token
+        old_port = use_port
         if probe_boardd(host, old_port, old_tok, timeout=0.6) is not None:
             try:
-                sock = socket.create_connection((host, old_port), timeout=1.0)
-                try:
-                    if old_tok:
-                        proto.send_frame(sock, proto.OP_AUTH, 1, proto.tlv_str(proto.TAG_TOKEN, old_tok))
-                        proto.recv_frame(sock)
-                    proto.send_frame(sock, proto.OP_SHUTDOWN, 2, proto.tlv_u8(proto.TAG_KEEP_FILES, 1))
-                    proto.recv_frame(sock)
-                finally:
-                    sock.close()
+                _send_with_auth(
+                    host,
+                    old_port,
+                    old_tok,
+                    proto.OP_SHUTDOWN,
+                    proto.tlv_u8(proto.TAG_KEEP_FILES, 1),
+                    timeout=1.0,
+                    fixed_seq=True,
+                )
                 time.sleep(0.2)
             except Exception:
                 pass
@@ -297,7 +329,7 @@ def ensure_boardd(
     new_token = token or secrets.token_hex(16)
     _ftp_upload(host, user, password, bin_path, remote_bin)
     use_idle = max(0, int(idle_timeout))
-    remote_dir = os.path.dirname(remote_bin) or DEFAULT_REMOTE_DIR
+    remote_dir = posixpath.dirname(remote_bin) or DEFAULT_REMOTE_DIR
     launch = (
         f"{remote_bin} --port {use_port} --token {new_token} "
         f"--pidfile {remote_dir}/boardd.pid --self-dir {remote_dir} "
@@ -346,21 +378,16 @@ def _tcp_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
 
 
 def _boardd_shell_best_effort(host: str, port: int, token: str, cmd: str, timeout_ms: int = 3000) -> None:
-    sock = socket.create_connection((host, port), timeout=max(1.0, timeout_ms / 1000.0))
-    try:
-        sock.settimeout(max(1.0, timeout_ms / 1000.0))
-        seq = 1
-        if token:
-            proto.send_frame(sock, proto.OP_AUTH, seq, proto.tlv_str(proto.TAG_TOKEN, token))
-            _, flags, _, _ = proto.recv_frame(sock)
-            if flags & proto.FLAG_ERROR:
-                return
-            seq += 1
-        payload = proto.tlv_str(proto.TAG_CMD, cmd) + proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
-        proto.send_frame(sock, proto.OP_SHELL, seq, payload)
-        proto.recv_frame(sock)
-    finally:
-        sock.close()
+    payload = proto.tlv_str(proto.TAG_CMD, cmd) + proto.tlv_u32(proto.TAG_TIMEOUT_MS, timeout_ms)
+    _send_with_auth(
+        host,
+        port,
+        token,
+        proto.OP_SHELL,
+        payload,
+        timeout=max(1.0, timeout_ms / 1000.0),
+        check_auth_error=True,
+    )
 
 
 def reboot_and_wait(
@@ -374,11 +401,7 @@ def reboot_and_wait(
     power_cmd: str = "",
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
 ) -> dict:
-    user = user or os.environ.get("SYLIXOS_USER", "root")
-    password = password or os.environ.get("SYLIXOS_PASSWORD", "root")
-    saved = load_board_state(host)
-    use_token = token or saved.get("token", "")
-    use_port = port if port else saved.get("port", DEFAULT_PORT)
+    user, password, saved, use_token, use_port = _resolve_board_conn(host, port, token, user, password)
     old_info = probe_boardd(host, use_port, use_token, timeout=1.0)
     old_pid = int(old_info.get("pid", 0)) if old_info is not None else 0
     old_arch = (

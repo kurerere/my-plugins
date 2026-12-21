@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,14 +41,11 @@ from sydb_lib.serial_proxy import SerialHub
 
 
 def _emit(data, as_json: bool) -> None:
-    if as_json:
+    if as_json or not isinstance(data, str):
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
-    if isinstance(data, str):
-        if data:
-            sys.stdout.write(data if data.endswith("\n") else data + "\n")
-    else:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+    if data:
+        sys.stdout.write(data if data.endswith("\n") else data + "\n")
 
 
 def _ensure_daemon_bg() -> None:
@@ -69,32 +67,80 @@ def _ensure_daemon_bg() -> None:
 
 
 def _decode_daemon_data(method: str, data):
-    if method == "read_file" and isinstance(data, dict) and "data_b64" in data:
-        out = dict(data)
-        out["data"] = base64.b64decode(out.pop("data_b64"))
-        return out
+    def _decode_entry(ent):
+        if isinstance(ent, dict) and "data_b64" in ent:
+            item = dict(ent)
+            item["data"] = base64.b64decode(item.pop("data_b64"))
+            return item
+        return ent
+
+    if method == "read_file":
+        return _decode_entry(data)
     if method == "read_many" and isinstance(data, list):
-        decoded = []
-        for ent in data:
-            if isinstance(ent, dict) and "data_b64" in ent:
-                item = dict(ent)
-                item["data"] = base64.b64decode(item.pop("data_b64"))
-                decoded.append(item)
-            else:
-                decoded.append(ent)
-        return decoded
+        return [_decode_entry(ent) for ent in data]
     return data
 
 
-def _resolve_forward_mode_spec(args) -> tuple[str, str]:
-    if args.local_spec:
-        return "local", args.local_spec
-    if args.remote_spec:
-        return "remote", args.remote_spec
-    return "", ""
+@contextmanager
+def _direct_serial(target: str):
+    host, port_s = target.rsplit(":", 1)
+    hub = SerialHub(host, int(port_s))
+    hub.start()
+    try:
+        yield hub
+    finally:
+        hub.stop()
+
+
+def _add_kill_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("pid", type=int)
+    subparser.add_argument(
+        "--signal",
+        type=int,
+        default=15,
+        help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
+    )
+    subparser.add_argument("--match", default="")
+    subparser.add_argument("--pgroup", action="store_true")
+
+
+def _build_kill_kwargs(args) -> dict:
+    kw: dict = {"pid": args.pid, "sig": args.signal, "match": args.match}
+    if args.pgroup:
+        kw["pgroup"] = True
+    return kw
+
+
+def _add_output_filter_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--grep", default="")
+    subparser.add_argument("-i", "--ignore-case", action="store_true")
+    subparser.add_argument("--head", type=int, default=0)
+    subparser.add_argument("--tail", type=int, default=0)
+    subparser.add_argument("--max-bytes", type=int, default=262144)
+
+
+def _emit_cmd_output(res: dict, as_json: bool) -> None:
+    if as_json:
+        _emit(res, True)
+        return
+    if res["stdout"]:
+        sys.stdout.write(res["stdout"])
+    if res["stderr"]:
+        sys.stderr.write(res["stderr"])
+
+
+def _add_gdb_common_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--elf", required=True)
+    subparser.add_argument("--pid", type=int)
+    subparser.add_argument("--exec", dest="remote_exec", default="")
+    subparser.add_argument("--port", dest="gdb_port", type=int, default=0)
+    subparser.add_argument("--sysroot", default="")
+    subparser.add_argument("--all-threads", action="store_true")
+    subparser.add_argument("--max-frames", type=int, default=0)
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_idle_timeout = int(os.environ.get("SYDB_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT))
     parser = argparse.ArgumentParser(prog="sydb")
     parser.add_argument("--board", default=os.environ.get("SYDB_BOARD", ""))
     parser.add_argument("--port", type=int, default=int(os.environ.get("SYDB_PORT", DEFAULT_PORT)))
@@ -108,14 +154,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("ping")
     p_bs = sub.add_parser("bootstrap")
     p_bs.add_argument("--force", action="store_true")
-    p_bs.add_argument("--idle-timeout", type=int, default=int(os.environ.get("SYDB_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT)))
+    p_bs.add_argument("--idle-timeout", type=int, default=default_idle_timeout)
     p_sd = sub.add_parser("shutdown")
     p_sd.add_argument("--keep-files", action="store_true")
 
     p_rb = sub.add_parser("reboot")
     p_rb.add_argument("--wait-ready", type=float, default=60.0)
     p_rb.add_argument("--power-cmd", default="")
-    p_rb.add_argument("--idle-timeout", type=int, default=int(os.environ.get("SYDB_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT)))
+    p_rb.add_argument("--idle-timeout", type=int, default=default_idle_timeout)
 
     p_lease = sub.add_parser("lease")
     p_lease.add_argument("lease_cmd", choices=("status", "acquire", "renew", "release"))
@@ -136,15 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_net.add_argument("--port", dest="net_port", type=int)
 
     p_kill = sub.add_parser("kill")
-    p_kill.add_argument("pid", type=int)
-    p_kill.add_argument(
-        "--signal",
-        type=int,
-        default=15,
-        help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
-    )
-    p_kill.add_argument("--match", default="")
-    p_kill.add_argument("--pgroup", action="store_true")
+    _add_kill_args(p_kill)
 
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("--out", required=True)
@@ -251,22 +289,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--cwd", default="")
     p_exec.add_argument("--env", action="append", default=[])
     p_exec.add_argument("--timeout", type=int, default=30000)
-    p_exec.add_argument("--grep", default="")
-    p_exec.add_argument("-i", "--ignore-case", action="store_true")
-    p_exec.add_argument("--head", type=int, default=0)
-    p_exec.add_argument("--tail", type=int, default=0)
-    p_exec.add_argument("--max-bytes", type=int, default=262144)
+    _add_output_filter_args(p_exec)
     p_exec.add_argument("--stack-size", default="")
     p_exec.add_argument("argv", nargs=argparse.REMAINDER)
 
     p_sh = sub.add_parser("shell")
     p_sh.add_argument("shell_cmd")
     p_sh.add_argument("--timeout", type=int, default=5000)
-    p_sh.add_argument("--grep", default="")
-    p_sh.add_argument("-i", "--ignore-case", action="store_true")
-    p_sh.add_argument("--head", type=int, default=0)
-    p_sh.add_argument("--tail", type=int, default=0)
-    p_sh.add_argument("--max-bytes", type=int, default=262144)
+    _add_output_filter_args(p_sh)
 
     p_proc = sub.add_parser("proc")
     psub = p_proc.add_subparsers(dest="proc_cmd", required=True)
@@ -279,15 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pstat = psub.add_parser("status")
     p_pstat.add_argument("--pid", type=int)
     p_pkill = psub.add_parser("kill")
-    p_pkill.add_argument("pid", type=int)
-    p_pkill.add_argument(
-        "--signal",
-        type=int,
-        default=15,
-        help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
-    )
-    p_pkill.add_argument("--match", default="")
-    p_pkill.add_argument("--pgroup", action="store_true")
+    _add_kill_args(p_pkill)
 
     p_ser = sub.add_parser("serial")
     ssub = p_ser.add_subparsers(dest="ser_cmd", required=True)
@@ -308,23 +330,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_gdb = sub.add_parser("gdb")
     gsub = p_gdb.add_subparsers(dest="gdb_cmd", required=True)
     p_ginsp = gsub.add_parser("inspect")
-    p_ginsp.add_argument("--elf", required=True)
-    p_ginsp.add_argument("--pid", type=int)
-    p_ginsp.add_argument("--exec", dest="remote_exec", default="")
-    p_ginsp.add_argument("--port", dest="gdb_port", type=int, default=0)
+    _add_gdb_common_args(p_ginsp)
     p_ginsp.add_argument("--break", dest="bp", default="")
     p_ginsp.add_argument("--eval", action="append", default=[])
-    p_ginsp.add_argument("--sysroot", default="")
-    p_ginsp.add_argument("--all-threads", action="store_true")
-    p_ginsp.add_argument("--max-frames", type=int, default=0)
     p_gbt = gsub.add_parser("bt")
-    p_gbt.add_argument("--elf", required=True)
-    p_gbt.add_argument("--pid", type=int)
-    p_gbt.add_argument("--exec", dest="remote_exec", default="")
-    p_gbt.add_argument("--port", dest="gdb_port", type=int, default=0)
-    p_gbt.add_argument("--sysroot", default="")
-    p_gbt.add_argument("--all-threads", action="store_true")
-    p_gbt.add_argument("--max-frames", type=int, default=0)
+    _add_gdb_common_args(p_gbt)
 
     p_kp = sub.add_parser("kprobe")
     ksub = p_kp.add_subparsers(dest="kp_cmd", required=True)
@@ -396,13 +406,9 @@ def _dispatch(args) -> int:
                     return 1
                 _emit(r if args.json else r["data"], args.json)
                 return 0
-            host, port_s = args.target.rsplit(":", 1)
-            hub = SerialHub(host, int(port_s))
-            hub.start()
-            try:
-                _emit(hub.tail(args.lines, clean=not args.raw), args.json)
-            finally:
-                hub.stop()
+            with _direct_serial(args.target) as hub:
+                out = hub.tail(args.lines, clean=not args.raw)
+                _emit({"ok": True, "data": out} if args.json else out, args.json)
             return 0
         if args.ser_cmd == "send":
             if daemon_running():
@@ -419,14 +425,9 @@ def _dispatch(args) -> int:
                     return 1
                 _emit(r if args.json else r["data"], args.json)
                 return 0
-            host, port_s = args.target.rsplit(":", 1)
-            hub = SerialHub(host, int(port_s))
-            hub.start()
-            try:
+            with _direct_serial(args.target) as hub:
                 out = hub.send(args.text, args.wait, args.timeout, clean=not args.raw)
                 _emit({"ok": True, "data": out} if args.json else out, args.json)
-            finally:
-                hub.stop()
             return 0
         if args.ser_cmd == "status":
             if not daemon_running():
@@ -437,6 +438,8 @@ def _dispatch(args) -> int:
         if args.ser_cmd == "detach":
             if daemon_running():
                 _emit(daemon_call({"action": "serial_detach", "target": args.target}), args.json)
+            else:
+                _emit({"ok": True, "detached": False, "running": False}, args.json)
             return 0
 
     if args.cmd == "forward" and args.fwd_args and args.fwd_args[0] in ("ls", "rm"):
@@ -487,7 +490,12 @@ def _dispatch(args) -> int:
         return 0
 
     if args.cmd == "forward":
-        mode, spec = _resolve_forward_mode_spec(args)
+        if args.local_spec:
+            mode, spec = "local", args.local_spec
+        elif args.remote_spec:
+            mode, spec = "remote", args.remote_spec
+        else:
+            mode, spec = "", ""
         if args.fwd_args:
             if args.fwd_args[0] != "add" or not mode or not spec:
                 print("error: usage: forward <-L|-R> <spec> | forward add <-L|-R> <spec> | forward ls | forward rm <id>", file=sys.stderr)
@@ -536,7 +544,7 @@ def _dispatch(args) -> int:
             signal.signal(signal.SIGTERM, prev_term)
         return 0
 
-    direct_cmd = args.cmd in ("put", "get", "sync", "gdb", "reboot", "forward", "snapshot", "kprobe_diff", "read_follow")
+    direct_cmd = args.cmd in ("put", "get", "sync", "gdb", "snapshot")
     if args.cmd == "read" and args.follow:
         direct_cmd = True
     if args.cmd == "kprobe" and args.kp_cmd == "diff":
@@ -592,6 +600,20 @@ def _dispatch(args) -> int:
         def shell_cmd(self, cmd: str, timeout_ms: int = 5000):
             return call_board("shell_cmd", cmd=cmd, timeout_ms=timeout_ms)
 
+    def _obs_client():
+        if use_daemon:
+            return nullcontext(_ObsProxy())
+        return BoardClient(args.board, args.port, args.token, arch=args.arch)
+
+    def _prepare_proc_args() -> tuple[list[str], str, int]:
+        argv = list(args.argv)
+        if argv and argv[0] == "--":
+            argv = argv[1:]
+        if argv and args.workspace:
+            argv[0] = rpath(argv[0])
+        cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
+        return argv, cwd, parse_size_bytes(args.stack_size)
+
     def rpath(p: str) -> str:
         return resolve_workspace_path(p, args.workspace)
 
@@ -615,34 +637,19 @@ def _dispatch(args) -> int:
         )
         return 0
     if args.cmd == "ps":
-        obs_cli = _ObsProxy() if use_daemon else None
-        if obs_cli is not None:
-            _emit(sys_ps(obs_cli, pid=args.pid, grep=args.grep), args.json)
-        else:
-            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
-                _emit(sys_ps(cli, pid=args.pid, grep=args.grep), args.json)
+        with _obs_client() as cli:
+            _emit(sys_ps(cli, pid=args.pid, grep=args.grep), args.json)
         return 0
     if args.cmd == "lsof":
-        obs_cli = _ObsProxy() if use_daemon else None
-        if obs_cli is not None:
-            _emit(sys_lsof(obs_cli, args.substr), args.json)
-        else:
-            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
-                _emit(sys_lsof(cli, args.substr), args.json)
+        with _obs_client() as cli:
+            _emit(sys_lsof(cli, args.substr), args.json)
         return 0
     if args.cmd == "net":
-        obs_cli = _ObsProxy() if use_daemon else None
-        if obs_cli is not None:
-            _emit(net_table(obs_cli, listen_only=args.listen, port=args.net_port), args.json)
-        else:
-            with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
-                _emit(net_table(cli, listen_only=args.listen, port=args.net_port), args.json)
+        with _obs_client() as cli:
+            _emit(net_table(cli, listen_only=args.listen, port=args.net_port), args.json)
         return 0
     if args.cmd == "kill":
-        kill_kw: dict = {"pid": args.pid, "sig": args.signal, "match": args.match}
-        if args.pgroup:
-            kill_kw["pgroup"] = True
-        _emit(call_board("proc_kill", **kill_kw), args.json)
+        _emit(call_board("proc_kill", **_build_kill_kwargs(args)), args.json)
         return 0
     if args.cmd == "tmp":
         if args.tmp_cmd == "create":
@@ -758,12 +765,7 @@ def _dispatch(args) -> int:
         _emit(call_board("chmod", path=rpath(args.path), mode=int(args.mode, 8)), args.json)
         return 0
     if args.cmd == "exec":
-        argv = list(args.argv)
-        if argv and argv[0] == "--":
-            argv = argv[1:]
-        if argv and args.workspace:
-            argv[0] = rpath(argv[0])
-        cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
+        argv, cwd, exec_stack = _prepare_proc_args()
         exec_kw: dict = {
             "argv": argv,
             "cwd": cwd,
@@ -776,17 +778,10 @@ def _dispatch(args) -> int:
             "tail_lines": args.tail,
             "max_bytes": args.max_bytes,
         }
-        exec_stack = parse_size_bytes(args.stack_size)
         if exec_stack > 0:
             exec_kw["stack_size"] = exec_stack
         res = call_board("exec_cmd", **exec_kw)
-        if args.json:
-            _emit(res, True)
-        else:
-            if res["stdout"]:
-                sys.stdout.write(res["stdout"])
-            if res["stderr"]:
-                sys.stderr.write(res["stderr"])
+        _emit_cmd_output(res, args.json)
         return res["exit_code"] if 0 <= res["exit_code"] < 256 else 1
     if args.cmd == "shell":
         res = call_board(
@@ -799,22 +794,11 @@ def _dispatch(args) -> int:
             tail_lines=args.tail,
             max_bytes=args.max_bytes,
         )
-        if args.json:
-            _emit(res, True)
-        else:
-            if res["stdout"]:
-                sys.stdout.write(res["stdout"])
-            if res["stderr"]:
-                sys.stderr.write(res["stderr"])
+        _emit_cmd_output(res, args.json)
         return 0 if res["exit_code"] == 0 else 1
     if args.cmd == "proc":
         if args.proc_cmd == "spawn":
-            argv = list(args.argv)
-            if argv and argv[0] == "--":
-                argv = argv[1:]
-            if argv and args.workspace:
-                argv[0] = rpath(argv[0])
-            cwd = rpath(args.cwd) if args.cwd else (rpath(".") if args.workspace else "")
+            argv, cwd, spawn_stack = _prepare_proc_args()
             log_path = rpath(args.log) if args.log else ""
             spawn_kw: dict = {
                 "argv": argv,
@@ -822,7 +806,6 @@ def _dispatch(args) -> int:
                 "env": args.env,
                 "log_path": log_path,
             }
-            spawn_stack = parse_size_bytes(args.stack_size)
             if spawn_stack > 0:
                 spawn_kw["stack_size"] = spawn_stack
             _emit(call_board("proc_spawn", **spawn_kw), args.json)
@@ -831,10 +814,7 @@ def _dispatch(args) -> int:
             _emit(call_board("proc_status", pid=args.pid), args.json)
             return 0
         if args.proc_cmd == "kill":
-            pkill_kw: dict = {"pid": args.pid, "sig": args.signal, "match": args.match}
-            if args.pgroup:
-                pkill_kw["pgroup"] = True
-            _emit(call_board("proc_kill", **pkill_kw), args.json)
+            _emit(call_board("proc_kill", **_build_kill_kwargs(args)), args.json)
             return 0
     if args.cmd == "kprobe":
         if args.kp_cmd == "load":
@@ -903,30 +883,16 @@ def _dispatch(args) -> int:
             _emit(cli.sync_dir(args.local_dir, target, delete=args.delete), args.json)
             return 0
         if args.cmd == "gdb":
-            if args.gdb_cmd == "inspect":
+            if args.gdb_cmd in ("inspect", "bt"):
+                is_inspect = args.gdb_cmd == "inspect"
                 res = gdb_inspect(
                     cli,
                     args.elf,
                     pid=args.pid,
                     remote_exec=args.remote_exec,
                     port=args.gdb_port,
-                    breakpoint=args.bp,
-                    expressions=args.eval,
-                    sysroot=args.sysroot,
-                    all_threads=args.all_threads,
-                    max_frames=args.max_frames,
-                )
-                _emit(res, True)
-                return 0
-            if args.gdb_cmd == "bt":
-                res = gdb_inspect(
-                    cli,
-                    args.elf,
-                    pid=args.pid,
-                    remote_exec=args.remote_exec,
-                    port=args.gdb_port,
-                    breakpoint="",
-                    expressions=[],
+                    breakpoint=args.bp if is_inspect else "",
+                    expressions=args.eval if is_inspect else [],
                     sysroot=args.sysroot,
                     all_threads=args.all_threads,
                     max_frames=args.max_frames,

@@ -153,69 +153,51 @@ def _pump_pair(
                 continue
 
             for key, mask in events:
-                tag = key.data
-                if tag == "a":
-                    if mask & selectors.EVENT_READ:
-                        try:
-                            chunk = sock_a.recv(READ_CHUNK)
-                        except (BlockingIOError, InterruptedError):
-                            chunk = None
-                        except OSError:
-                            eof_a = True
-                            eof_b = True
-                            buf_ab.clear()
-                            buf_ba.clear()
-                            break
-                        if chunk is not None:
-                            if not chunk:
+                if key.data == "a":
+                    cur_sock, in_buf, out_buf, is_a = sock_a, buf_ab, buf_ba, True
+                else:
+                    cur_sock, in_buf, out_buf, is_a = sock_b, buf_ba, buf_ab, False
+                if mask & selectors.EVENT_READ:
+                    try:
+                        chunk = cur_sock.recv(READ_CHUNK)
+                    except (BlockingIOError, InterruptedError):
+                        chunk = None
+                    except OSError:
+                        eof_a = True
+                        eof_b = True
+                        buf_ab.clear()
+                        buf_ba.clear()
+                        break
+                    if chunk is not None:
+                        if not chunk:
+                            if is_a:
                                 eof_a = True
                             else:
-                                buf_ab.extend(chunk)
-                    if mask & selectors.EVENT_WRITE and buf_ba:
-                        try:
-                            sent = sock_a.send(buf_ba)
-                        except (BlockingIOError, InterruptedError):
-                            sent = 0
-                        except OSError:
-                            eof_a = True
-                            eof_b = True
-                            buf_ab.clear()
-                            buf_ba.clear()
-                            break
-                        if sent > 0:
-                            del buf_ba[:sent]
-                            rx_bytes += sent
-                else:
-                    if mask & selectors.EVENT_READ:
-                        try:
-                            chunk = sock_b.recv(READ_CHUNK)
-                        except (BlockingIOError, InterruptedError):
-                            chunk = None
-                        except OSError:
-                            eof_a = True
-                            eof_b = True
-                            buf_ab.clear()
-                            buf_ba.clear()
-                            break
-                        if chunk is not None:
-                            if not chunk:
                                 eof_b = True
-                            else:
-                                buf_ba.extend(chunk)
-                    if mask & selectors.EVENT_WRITE and buf_ab:
-                        try:
-                            sent = sock_b.send(buf_ab)
-                        except (BlockingIOError, InterruptedError):
-                            sent = 0
-                        except OSError:
-                            eof_a = True
-                            eof_b = True
-                            buf_ab.clear()
-                            buf_ba.clear()
-                            break
-                        if sent > 0:
-                            del buf_ab[:sent]
+                        else:
+                            in_buf.extend(chunk)
+                if mask & selectors.EVENT_WRITE and out_buf:
+                    try:
+                        sent = cur_sock.send(out_buf)
+                    except (BlockingIOError, InterruptedError):
+                        sent = 0
+                    except OSError:
+                        eof_a = True
+                        eof_b = True
+                        buf_ab.clear()
+                        buf_ba.clear()
+                        break
+                    if sent > 0:
+                        del out_buf[:sent]
+                        if is_a:
+                            rx_bytes += sent
+                        else:
                             tx_bytes += sent
+
+            if tx_bytes or rx_bytes:
+                on_bytes(tx_bytes, rx_bytes)
+                tx_bytes = 0
+                rx_bytes = 0
 
             if eof_a and not buf_ab and not half_b:
                 try:
@@ -233,7 +215,41 @@ def _pump_pair(
         sel.close()
         _close_quiet(sock_a)
         _close_quiet(sock_b)
-        on_bytes(tx_bytes, rx_bytes)
+        if tx_bytes or rx_bytes:
+            on_bytes(tx_bytes, rx_bytes)
+
+
+def _run_relay(owner, sock_a: socket.socket, sock_b: socket.socket) -> bool:
+    with owner._lock:
+        if owner._stop_event.is_set():
+            return False
+        owner._active_socks.add(sock_a)
+        owner._active_socks.add(sock_b)
+
+    def _add_bytes(tx: int, rx: int) -> None:
+        with owner._lock:
+            owner._tx_bytes += tx
+            owner._rx_bytes += rx
+
+    _pump_pair(sock_a, sock_b, owner._stop_event, _add_bytes)
+    return True
+
+
+def _cleanup_relay(
+    owner,
+    registered: bool,
+    sock_a: socket.socket | None,
+    sock_b: socket.socket | None,
+) -> None:
+    if not registered:
+        _close_quiet(sock_a)
+        _close_quiet(sock_b)
+    with owner._lock:
+        if sock_a is not None:
+            owner._active_socks.discard(sock_a)
+        if sock_b is not None:
+            owner._active_socks.discard(sock_b)
+        owner._worker_threads.discard(threading.current_thread())
 
 
 class LocalForwarder:
@@ -290,7 +306,7 @@ class LocalForwarder:
                 break
             try:
                 client_sock, _ = lsock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -315,32 +331,13 @@ class LocalForwarder:
                 + proto.tlv_u32(proto.TAG_TIMEOUT_MS, self.dial_timeout_ms)
             )
             _rpc_call(remote_sock, proto.OP_TCP_DIAL, 2, payload)
-            with self._lock:
-                if self._stop_event.is_set():
-                    return
-                self._active_socks.add(client_sock)
-                self._active_socks.add(remote_sock)
-                registered = True
-
-            def _add_bytes(tx: int, rx: int) -> None:
-                with self._lock:
-                    self._tx_bytes += tx
-                    self._rx_bytes += rx
-
-            _pump_pair(client_sock, remote_sock, self._stop_event, _add_bytes)
+            registered = _run_relay(self, client_sock, remote_sock)
         except Exception as exc:
             with self._lock:
                 if not self._stop_event.is_set():
                     self._last_error = str(exc)
         finally:
-            if not registered:
-                _close_quiet(client_sock)
-                _close_quiet(remote_sock)
-            with self._lock:
-                self._active_socks.discard(client_sock)
-                if remote_sock is not None:
-                    self._active_socks.discard(remote_sock)
-                self._worker_threads.discard(threading.current_thread())
+            _cleanup_relay(self, registered, client_sock, remote_sock)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -391,7 +388,7 @@ class RemoteForwarder:
         board_port: int,
         spec: str,
         token: str = "",
-        wait_timeout_ms: int = 5000,
+        wait_timeout_ms: int = 1000,
         connect_timeout: float = 10.0,
     ):
         self.board_host = board_host
@@ -423,20 +420,23 @@ class RemoteForwarder:
         self._ctrl_seq += 1
         return self._ctrl_seq
 
+    def _send_close_locked(self) -> None:
+        if self._closed_sent or not self.tunnel_id or self._ctrl_sock is None:
+            return
+        self._closed_sent = True
+        try:
+            _rpc_call(
+                self._ctrl_sock,
+                proto.OP_TCP_CLOSE,
+                self._next_seq(),
+                proto.tlv_str(proto.TAG_TUNNEL_ID, self.tunnel_id),
+            )
+        except Exception:
+            pass
+
     def _send_close_if_needed(self) -> None:
         with self._ctrl_lock:
-            if self._closed_sent or not self.tunnel_id or self._ctrl_sock is None:
-                return
-            self._closed_sent = True
-            try:
-                _rpc_call(
-                    self._ctrl_sock,
-                    proto.OP_TCP_CLOSE,
-                    self._next_seq(),
-                    proto.tlv_str(proto.TAG_TUNNEL_ID, self.tunnel_id),
-                )
-            except Exception:
-                pass
+            self._send_close_locked()
 
     def start(self) -> "RemoteForwarder":
         if self._running:
@@ -508,53 +508,29 @@ class RemoteForwarder:
                 + proto.tlv_str(proto.TAG_CONN_TOKEN, conn_token)
             )
             _rpc_call(remote_sock, proto.OP_TCP_ACCEPT, 2, payload)
-            with self._lock:
-                if self._stop_event.is_set():
-                    return
-                self._active_socks.add(local_sock)
-                self._active_socks.add(remote_sock)
-                registered = True
-
-            def _add_bytes(tx: int, rx: int) -> None:
-                with self._lock:
-                    self._tx_bytes += tx
-                    self._rx_bytes += rx
-
-            _pump_pair(local_sock, remote_sock, self._stop_event, _add_bytes)
+            registered = _run_relay(self, local_sock, remote_sock)
         except Exception as exc:
             with self._lock:
                 if not self._stop_event.is_set():
                     self._last_error = str(exc)
         finally:
-            if not registered:
-                _close_quiet(local_sock)
-                _close_quiet(remote_sock)
-            with self._lock:
-                if local_sock is not None:
-                    self._active_socks.discard(local_sock)
-                if remote_sock is not None:
-                    self._active_socks.discard(remote_sock)
-                self._worker_threads.discard(threading.current_thread())
+            _cleanup_relay(self, registered, local_sock, remote_sock)
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._ctrl_lock.acquire(blocking=False):
+        acquired = self._ctrl_lock.acquire(blocking=False)
+        if acquired:
             try:
-                if not self._closed_sent and self.tunnel_id and self._ctrl_sock is not None:
-                    self._closed_sent = True
-                    try:
-                        _rpc_call(
-                            self._ctrl_sock,
-                            proto.OP_TCP_CLOSE,
-                            self._next_seq(),
-                            proto.tlv_str(proto.TAG_TUNNEL_ID, self.tunnel_id),
-                        )
-                    except Exception:
-                        pass
+                self._send_close_locked()
             finally:
                 self._ctrl_lock.release()
-        if self._wait_thread is not None:
-            self._wait_thread.join(timeout=1.5)
+        elif self._wait_thread is not None:
+            join_wait = max(1.5, min(self.wait_timeout_ms / 1000.0 + 0.5, 6.0))
+            self._wait_thread.join(timeout=join_wait)
+        if self._wait_thread is not None and not self._wait_thread.is_alive():
+            self._wait_thread = None
+        if self._wait_thread is None and not self._closed_sent:
+            self._send_close_if_needed()
         ctrl = self._ctrl_sock
         _shutdown_quiet(ctrl)
         if self._wait_thread is not None:

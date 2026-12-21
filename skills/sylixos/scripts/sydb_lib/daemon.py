@@ -10,6 +10,7 @@ from pathlib import Path
 from .bootstrap import DEFAULT_PORT, load_board_state
 from .client import BoardClient
 from .forward import LocalForwarder, RemoteForwarder
+from . import protocol as proto
 from .protocol import SydbError
 from .serial_proxy import SerialHub
 
@@ -122,7 +123,7 @@ def _encode_result(method: str, res):
 
 def _handle_board_call(state: _State, req: dict) -> dict:
     host = req["host"]
-    port = int(req.get("port", 23987))
+    port = int(req.get("port", DEFAULT_PORT))
     token = req.get("token", "")
     arch = req.get("arch", "")
     method = req.get("method", "")
@@ -146,12 +147,14 @@ def _handle_board_call(state: _State, req: dict) -> dict:
                 return {"ok": True, "data": _encode_result(method, res)}
             except SydbError as exc:
                 return {"ok": False, "code": exc.code, "error": exc.message}
-            except (OSError, ConnectionError, ValueError) as exc:
+            except (OSError, proto.ProtocolError) as exc:
                 last_exc = exc
                 cli.close()
                 if attempt == 0 and (not sent or retryable):
                     continue
                 break
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": str(last_exc)}
 
 
@@ -262,7 +265,7 @@ def _handle_rpc(state: _State, req: dict) -> dict:
             state,
             {
                 "host": req["host"],
-                "port": req.get("port", 23987),
+                "port": req.get("port", DEFAULT_PORT),
                 "token": req.get("token", ""),
                 "method": "ping",
                 "kwargs": {},

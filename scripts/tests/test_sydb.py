@@ -1,14 +1,18 @@
+import io
+import json
 import socket
 import subprocess
 import sys
 import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sylixos"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
+import sydb as sydb_cli
 from sydb_lib import bootstrap, observe, protocol as proto
 from sydb_lib.serial_proxy import SerialHub, TelnetFilter
 
@@ -134,6 +138,23 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(res["phys"]["free"], 3072)
         self.assertEqual(res["objects"], {})
         self.assertIn("Event full", res["objects_error"])
+
+    def test_cli_stat_returns_object_envelope(self):
+        out = io.StringIO()
+        entries = [
+            {"path": "/tmp", "exists": True, "is_dir": True, "mode": "0o755", "size": 0, "mtime": 1},
+        ]
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=False),
+            mock.patch.object(sydb_cli.BoardClient, "connect"),
+            mock.patch.object(sydb_cli.BoardClient, "close"),
+            mock.patch.object(sydb_cli.BoardClient, "stat", return_value=entries),
+            redirect_stdout(out),
+        ):
+            rc = sydb_cli.main(["--board", "192.168.5.102", "--json", "stat", "/tmp"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(parsed, {"count": 1, "entries": entries})
 
 
 if __name__ == "__main__":

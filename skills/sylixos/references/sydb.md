@@ -20,7 +20,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `daemon start | stop | status`：管理宿主侧 `hostd.sock` 池化守护；仅对只读幂等请求（含 `read_many`）失败重试 1 次，不重放 `lease` 与写/执行/控制请求。
 
 ### 文件、检索与追踪
-- `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要。不存在的路径仍返回退出码 `0`，判存在性须检查返回 JSON 的 `exists` 字段。
+- `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要，返回 `{"count": N, "entries": [...]}` 对象格式。不存在的路径仍返回退出码 `0`，判存在性须检查各 `entries[i]["exists"]` 字段。
 - `ls <path> [--depth 1] [--glob PAT]`：递归列出目录项。
 - `read <path> [--offset N] [--len N] [--start-line N] [--end-line N] [--head N] [--tail N] [--max-bytes 262144]`：默认输出原始字节，`--json` 时按 UTF-8 替换解码。`--head N` 与 `--tail`/`--start-line`/`--end-line` 互斥。
 - `read <path> --follow [--interval 0.5] [--cursor FILE] [--max-polls 0] [--max-bytes 262144]`：基于 `stat`+`read` 与头部 SHA-256 指纹增量续读，自动检测日志截断/轮转并重置游标；直连运行，支持 `Ctrl-C` 退出。

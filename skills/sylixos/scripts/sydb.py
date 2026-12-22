@@ -752,7 +752,8 @@ def _dispatch(args) -> int:
             _emit(call_board("ws_rm", remove_all=True), args.json)
             return 0
     if args.cmd == "stat":
-        _emit(call_board("stat", paths=[rpath(p) for p in args.paths], want_crc32=args.crc32, want_sha256=args.sha256), args.json)
+        entries = call_board("stat", paths=[rpath(p) for p in args.paths], want_crc32=args.crc32, want_sha256=args.sha256)
+        _emit({"count": len(entries), "entries": entries}, args.json)
         return 0
     if args.cmd == "ls":
         _emit(call_board("list_dir", path=rpath(args.path), max_depth=args.depth, glob=args.glob), args.json)

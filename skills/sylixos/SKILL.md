@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。覆盖板卡操作（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、AcoHub 与离线手册检索、C/C++ 项目创建与移植、RealEvo-Stream CLI（rl-project/rl-build/rl-package）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索安装、打包发布。
+description: SylixOS 及 ECS、JSRE、VSOA、sycc、RealEvo-Stream、Armory 相关任务。覆盖板卡操作（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、AcoHub 与离线手册检索、C/C++ 移植与交叉编译、离线 ELF/ABI 校验、.rlproject 迁移与 Armory 打包发布（优先 sycc，旧工程兼容回退 rl-*）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索安装。
 ---
 
 # SylixOS
@@ -12,9 +12,10 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 | 板卡操作、文件传输、目标 Shell 与串口代理（arm64/x86-64 优先 `sydb`，Telnet/FTP 备用） | [board.md](references/board.md) |
 | `sydb` 完整子命令参数与只读内核探针（`kprobe`） | [sydb.md](references/sydb.md) |
 | 文档与手册检索（AcoHub / 本地离线） | [docs.md](references/docs.md) |
+| 应用/库/内核模块交叉编译、离线 ELF/ABI 校验、`.rlproject` 迁移与 Armory 打包发布（首选 `sycc`） | [sycc.md](references/sycc.md) |
 | C/C++ 移植工作流、多架构适配、平台 API 与内核差异 | [porting.md](references/porting.md) |
-| RealEvo-Stream 工程创建、构建检查与依赖管理（`rl-*`） | [realevo-stream.md](references/realevo-stream.md) |
-| Armory 软件包检索、远端安装与打包发布 | [armory.md](references/armory.md) |
+| 旧 RealEvo-Stream 工程兼容与工作区管理（`rl-*`，仅既有 `.rlproject` 工程回退） | [realevo-stream.md](references/realevo-stream.md) |
+| Armory 软件包检索、远端安装、版本命名与原生 CLI 打包发布边界 | [armory.md](references/armory.md) |
 | 远程 GDB 调试（含 `sydb gdb` 快捷路径与手工流程） | [gdb.md](references/gdb.md) |
 | SD 启动盘与 FAT32 启动失败排查 | [boot-media.md](references/boot-media.md) |
 

@@ -1,6 +1,6 @@
 # Armory 制品与包管理
 
-仅查询手册用法或 API 时读取 [docs.md](docs.md)，不进入安装、打包或发布流程。目标端命令执行与运行验证见 [board.md](board.md)。
+仅查询手册用法或 API 时读取 [docs.md](docs.md)，不进入安装、打包或发布流程。项目侧 `-devel` 依赖拉取、自动化打包与安全发布优先使用 `sycc`（`sycc dep fetch`、`sycc package`、`sycc publish`，见 [sycc.md](sycc.md)）；目标端命令执行与运行验证见 [board.md](board.md)。
 
 ## 软件包检索与远端安装
 
@@ -8,7 +8,7 @@
 
 - 目标板缺少命令行工具、运行时库或中间件，或准备移植第三方依赖前，先用 `armory search <keyword>`（支持 `--page-num`、`--page-size`）检索现成包。当前源未命中时，用 `armory repo ls` 检查其他已配置仓库。
 - 目标板缺少基础 POSIX 命令行工具时，优先看 `@sylixos/binutils`（面向 SylixOS 的常用命令行工具合集，不是 GNU ELF 工具链）。命令清单与限制随版本变化，查找特定命令前用 `armory doc @sylixos/binutils --readme-only` 实时核对；需补齐整套工具时，核对平台与架构后直接安装。
-- 区分远端可安装包（`installable: true`）与本机开发包（如 `*-devel` 头文件、SDK、宿主工具链，`installable: false`）。开发包用 `armory get` 下载或经 `rl-package install` 装入工作区，不走 `armory install`。
+- 区分远端可安装包（`installable: true`）与本机开发包（如 `*-devel` 头文件、SDK、宿主工具链，`installable: false`）。开发包优先经 `sycc dep fetch` 拉取至只读缓存（见 [sycc.md](sycc.md)），或用 `armory get` 下载 / `rl-package install` 装入旧工作区，不走 `armory install`。
 - 安装前只读核验：`armory info <package-spec>` 查版本与可安装状态；`armory doc <package-spec> --armory-json-only`（或 `--readme-only`）在不下载制品的情况下核对 `platforms`（`name`、`arch`、`minSupportedVersion`）、`installable`、说明与依赖；`armory dep ls <package-spec>` 查依赖树；`armory platform list`、`armory arch list` 核对标准名称；`armory remote ls`、`armory list -r <alias>` 确认目标别名与已安装包。
 
 ### 非交互与脚本化安装
@@ -44,6 +44,8 @@ armory install <package-spec> -r <alias> -p <platform> -a <arch> --no-input --js
 ## 打包、解包与发布边界
 
 包名、平台、最低系统版本、文件布局与发布脚本以当前项目配置和 CLI `--help` 为准。
+
+- 已有 `.sycc/config.toml` 的工程优先使用 `sycc package` 与 `sycc publish`（见 [sycc.md](sycc.md)）：自动按显式白名单打可复现 USTAR `.tar.gz`、完成 strip 前/后/沙箱解压后三级 `sycc verify`、输出干净 `armory.json`/`README.md`/`SHA256SUMS`，并在发布前强制执行 `--dry-run --json --no-input` 预检。手工维护或非 `sycc` 工程按以下原生 `armory` CLI 流程操作。
 
 - 初始化包目录可用 `armory init [<@namespace>/]<pkg>[@<ver>] --no-input --json`，生成 `<@namespace>/<pkg>/{armory.json, README.md, assets/image}`。默认模板的 `installable` 为 `false`、`platforms` 为 `Generic`/`noarch`，发目标板运行时包时须按实际平台和架构修改。随源码维护包元数据时，可放在项目约定的独立或隐藏目录（如 `.armory/<@namespace>/<pkg>/`），临时打包归档输出到被 Git 忽略的目录。
 - 发布到 Armory 的 `README.md` 面向安装使用者，只保留软件简介、安装方式、目标端用法与限制，不写入项目内部构建、打包或发布流程。已发布版本的说明可用 `armory update-readme <package-spec>` 单独修正。

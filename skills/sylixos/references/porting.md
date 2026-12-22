@@ -1,13 +1,13 @@
 # SylixOS 移植与平台差异
 
-按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。制品检索与发布见 [armory.md](armory.md)，工程创建与构建见 [realevo-stream.md](realevo-stream.md)，目标操作与调试见 [board.md](board.md) 和 [gdb.md](gdb.md)。
+按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。交叉编译、离线 ELF/ABI 校验与打包首选 [sycc.md](sycc.md)，制品检索与远端安装见 [armory.md](armory.md)，旧 `.rlproject` 工程兼容见 [realevo-stream.md](realevo-stream.md)，目标操作与调试见 [board.md](board.md) 和 [gdb.md](gdb.md)。
 
 ## 移植工作流与构建选型
 
-1. 先查现成制品：移植主程序或补齐第三方依赖前，先用 `armory search` 查运行时包与 `*-devel` 开发包，已有可用包时不重复移植。
-2. 优先用 RealEvo-Stream 托管构建：上游使用 CMake、Autotools 或 Meson 时，先用 `rl-project create --source=...` 生成工程与交叉配置，避免手工维护交叉宏和工具链参数。脱离工作区独立交叉编译时，再显式引用 RealEvo 目录下的 `sylixos.toolchain.cmake` 或 `sylixos.toolchain.autotools.sh` 与 `config.site-sylixos`。
+1. 先查现成制品：移植主程序或补齐第三方依赖前，先用 `armory search` 查运行时包与 `*-devel` 开发包，已有可用包时不重复移植。`-devel` 依赖优先用 `sycc dep fetch` 拉取至只读缓存目录，不污染共享 rootfs。
+2. 优先用 `sycc` 托管交叉构建：上游使用 CMake、Autotools、Make、GYP 或自定义脚本时，先用 `sycc init` 生成 `.sycc/` 配置并通过 `sycc cmake` / `sycc run` 构建（见 [sycc.md](sycc.md)），零 `.realevo/` 耦合且自动管理多架构 ABI 与只读 Base 视图。既有 `.rlproject` 工程可用 `sycc migrate` 迁移；仅明确要求维持旧工作区时回退 `rl-project` / `rl-build`（见 [realevo-stream.md](realevo-stream.md)）。
 3. 隔离上游与移植改动：项目无既有分支约定时，建议将上游仓库设为只读 `upstream`（禁用推送），在独立移植分支（如 `feat/sylixos`）承载最小化改动，便于对照基线升级。
-4. 闭环验证：交叉编译通过后，依次执行 `rl-build symbolcheck`、交叉 `readelf -d` 检查动态依赖，再部署到目标板实测。第三方命令行工具在无特殊路径要求时优先放到 `/usr/local/bin`，避免污染 `/bin`。
+4. 闭环验证：交叉编译通过后，优先执行 `sycc verify <elf...> --base <base> --arch <plat>` 一次覆盖 ELF 格式、宿主污染、无 symver、传递闭包符号归因与 x86-64/ARM64 ABI 静态检查（旧工程再回退 `rl-build symbolcheck` 与手工 `readelf`/`nm`），随后部署到目标板实测。第三方命令行工具在无特殊路径要求时优先放到 `/usr/local/bin`，避免污染 `/bin`。
 
 ## 头文件声明与内核实现差异
 
@@ -31,9 +31,9 @@
 
 已有 ARM64 移植项目扩展到 x86-64 或其他架构时，按以下顺序核对并验证。
 
-1. 核对多架构构建与打包配置。检查 `.rlproject/.rlconfig` 的 `platform` 字段、`Makefile` 工具链 `PATH` 追加逻辑、`armory.json` 或 `.armoryrc.json` 以及打包脚本，去掉 `ARM64_GENERIC` 或 `platforms[0]` 硬编码。
-2. 核对静态 ELF 与基线符号。运行交叉 `readelf -h` 确认目标架构（x86-64 须为 `ELF64` 和 `Advanced Micro Devices X86-64`）。用 `nm -D --undefined-only` 提取全部 `U` 符号，与对应架构 `symbol.c`、`libvpmpdm.so` 和 `libcextern.so` 求差集并确保差集为空。
-3. 排查新激活的架构分支与线程生命周期。检索上游 `__x86_64__`、`cpuid`、`rdtsc`、SSE 和 `long double` 分支，核对其兼容 `sylixos.toolchain.cmake` 的 `-m64 -mno-red-zone -mlong-double-64` 选项。同步复核线程 CPU 亲和度与后台线程退出回收逻辑。
+1. 核对多架构构建与打包配置。检查 `.sycc/config.toml` 的 `[targets]` 与 `[[armory]]` 配置（旧工程核对 `.rlproject/.rlconfig` 的 `platform` 字段、`Makefile` 工具链 `PATH` 追加逻辑、`armory.json` 或 `.armoryrc.json` 以及打包脚本），去掉 `ARM64_GENERIC` 或 `platforms[0]` 硬编码。
+2. 核对静态 ELF、基线符号与 ABI。优先运行 `sycc verify <elf> --base <base> --arch X86_64`（覆盖 ELF 架构、基线与传递闭包符号差集以及 `-mno-red-zone` / `-mlong-double-64` 静态检查）；手工复核时用交叉 `readelf -h` 确认 `ELF64` 和 `Advanced Micro Devices X86-64`，并用 `nm -D --undefined-only` 提取全部 `U` 符号与对应架构 `symbol.c`、`libvpmpdm.so`、`libcextern.so` 求差集并确保差集为空。
+3. 排查新激活的架构分支与线程生命周期。检索上游 `__x86_64__`、`cpuid`、`rdtsc`、SSE 和 `long double` 分支，核对其兼容 `-m64 -mno-red-zone -mlong-double-64`（由 `sycc` 或旧 `sylixos.toolchain.cmake` 注入）。同步复核线程 CPU 亲和度与后台线程退出回收逻辑。
 4. 在目标板隔离目录实测。先只读执行 `uname -a`、`modules`、`cat /etc/profile`、`df` 与 `ll /` 确认内核、已加载 `.ko`、`VPROC_EXIT_FORCE` 和可写挂载点。再上传二进制到独立临时目录测试常规路径、x86-64 专属路径和异常退出码，测完删除临时目录。
 
 ## 通用内核与 POSIX 历史坑

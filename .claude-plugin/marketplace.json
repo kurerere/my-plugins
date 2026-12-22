@@ -21,11 +21,12 @@
     },
     {
       "name": "sylixos",
-      "description": "SylixOS 开发、板卡操作、移植与调试",
+      "description": "SylixOS 开发、交叉编译、板卡操作、移植与调试",
       "source": "./",
       "strict": false,
       "skills": [
         "./skills/sylixos",
+        "./skills/sycc",
         "./skills/sylixos-skill-audit"
       ]
     },

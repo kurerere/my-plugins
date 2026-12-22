@@ -1,6 +1,6 @@
 # RealEvo-Stream
 
-新建移植、交叉编译、离线 ELF/ABI 校验与 Armory 打包优先使用 `sycc`（见 [sycc.md](sycc.md)）；既有 `.rlproject` 工程可用 `sycc migrate` 迁移至 `.sycc/`（默认保留旧文件）。仅在维护旧 RealEvo-Stream 工作区或明确要求使用 `rl-*` 时按本文操作，命令选项以本机 `rl-* --help` 为准。目标端传输与运行见 [board.md](board.md)，远程调试见 [gdb.md](gdb.md)。
+新建移植、交叉编译、离线 ELF/ABI 校验与 Armory 打包优先使用 `sycc`（见独立的 `sycc` 技能）；既有 `.rlproject` 工程可用 `sycc migrate` 迁移至 `.sycc/`（默认保留旧文件）。仅在维护旧 RealEvo-Stream 工作区或明确要求使用 `rl-*` 时按本文操作，命令选项以本机 `rl-* --help` 为准。目标端传输与运行见 [board.md](board.md)，远程调试见 [gdb.md](gdb.md)。
 
 ## 工作区与目录约束
 
@@ -30,8 +30,8 @@ rl-project create --name=<name> --source=<dir|archive|git> [--branch=<branch>] [
 - 若报 `<arch>-sylixos-elf-gcc not found in PATH`，先将 RealEvo 安装目录下对应 `compiler/<toolchain>/bin` 加入 `PATH`。多架构 `Makefile` 仅为 SylixOS 目标把对应工具链目录追加到 `PATH` 末尾，保留用户显式 `PATH` 优先级且不改动宿主原生构建目标。
 - `--parallel` 须传 `1` 到 `$(nproc)` 之间的正整数。传入 `0` 或越界值会被拒绝并回退为 `1`。
 - 构建类型由 `.rlproject/.rlconfig` 的 `debug_level` 决定。`release` 编译仍携带调试符号（如 `-g3 -gdwarf-2`），不执行 strip 会使产物体积显著增大；部署或打包前确认 `--strip=true`，并另行保留未剥离符号的 ELF 供 GDB 调试。
-- 构建完成后优先用 `sycc verify` 做全量离线校验（见 [sycc.md](sycc.md)）；仅使用 `rl-*` 时运行 `rl-build symbolcheck --platforms=<PLATFORM>`，配合交叉 `readelf -h`、`readelf -d` 与 `nm -D --undefined-only` 核对目标架构、动态依赖及当前 SDK `symbol.c`、`libvpmpdm.so`、`libcextern.so` 导出差集，确认不依赖未加载的可选 `.ko` 模块符号。
-- 当前版本 `rl-build package` 只打印完成提示而不生成归档，实际打包优先走 `sycc package`（见 [sycc.md](sycc.md)）或 `rl-package package` / 原生 Armory 打包流程（见 [armory.md](armory.md)）。
+- 构建完成后优先用 `sycc verify` 做全量离线校验（见独立的 `sycc` 技能）；仅使用 `rl-*` 时运行 `rl-build symbolcheck --platforms=<PLATFORM>`，配合交叉 `readelf -h`、`readelf -d` 与 `nm -D --undefined-only` 核对目标架构、动态依赖及当前 SDK `symbol.c`、`libvpmpdm.so`、`libcextern.so` 导出差集，确认不依赖未加载的可选 `.ko` 模块符号。
+- 当前版本 `rl-build package` 只打印完成提示而不生成归档，实际打包优先走 `sycc package`（见独立的 `sycc` 技能）或 `rl-package package` / 原生 Armory 打包流程（见 [armory.md](armory.md)）。
 
 ## 依赖安装与设备上传
 

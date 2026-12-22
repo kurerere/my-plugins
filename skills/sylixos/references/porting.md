@@ -1,11 +1,11 @@
 # SylixOS 移植与平台差异
 
-按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。交叉编译、离线 ELF/ABI 校验与打包首选 [sycc.md](sycc.md)，制品检索与远端安装见 [armory.md](armory.md)，旧 `.rlproject` 工程兼容见 [realevo-stream.md](realevo-stream.md)，目标操作与调试见 [board.md](board.md) 和 [gdb.md](gdb.md)。
+按实际依赖选择上游分支（FreeBSD、Linux、POSIX、RTOS 无固定优先级，逐项核对同名接口），将平台差异收敛在最小范围。交叉编译、离线 ELF/ABI 校验与打包首选独立的 `sycc` 技能，制品检索与远端安装见 [armory.md](armory.md)，旧 `.rlproject` 工程兼容见 [realevo-stream.md](realevo-stream.md)，目标操作与调试见 [board.md](board.md) 和 [gdb.md](gdb.md)。
 
 ## 移植工作流与构建选型
 
 1. 先查现成制品：移植主程序或补齐第三方依赖前，先用 `armory search` 查运行时包与 `*-devel` 开发包，已有可用包时不重复移植。`-devel` 依赖优先用 `sycc dep fetch` 拉取至只读缓存目录，不污染共享 rootfs。
-2. 优先用 `sycc` 托管交叉构建：上游使用 CMake、Autotools、Make、GYP 或自定义脚本时，先用 `sycc init` 生成 `.sycc/` 配置并通过 `sycc cmake` / `sycc run` 构建（见 [sycc.md](sycc.md)），零 `.realevo/` 耦合且自动管理多架构 ABI 与只读 Base 视图。既有 `.rlproject` 工程可用 `sycc migrate` 迁移；仅明确要求维持旧工作区时回退 `rl-project` / `rl-build`（见 [realevo-stream.md](realevo-stream.md)）。
+2. 优先用 `sycc` 托管交叉构建：上游使用 CMake、Autotools、Make、GYP 或自定义脚本时，先用 `sycc init` 生成 `.sycc/` 配置并通过 `sycc build` / `sycc cmake` / `sycc run` 构建（详见独立的 `sycc` 技能），零 `.realevo/` 耦合且自动管理多架构 ABI 与只读 Base 视图。既有 `.rlproject` 工程可用 `sycc migrate` 迁移；仅明确要求维持旧工作区时回退 `rl-project` / `rl-build`（见 [realevo-stream.md](realevo-stream.md)）。
 3. 隔离上游与移植改动：项目无既有分支约定时，建议将上游仓库设为只读 `upstream`（禁用推送），在独立移植分支（如 `feat/sylixos`）承载最小化改动，便于对照基线升级。
 4. 闭环验证：交叉编译通过后，优先执行 `sycc verify <elf...> --base <base> --arch <plat>` 一次覆盖 ELF 格式、宿主污染、无 symver、传递闭包符号归因与 x86-64/ARM64 ABI 静态检查（旧工程再回退 `rl-build symbolcheck` 与手工 `readelf`/`nm`），随后部署到目标板实测。第三方命令行工具在无特殊路径要求时优先放到 `/usr/local/bin`，避免污染 `/bin`。
 

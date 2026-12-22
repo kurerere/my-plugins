@@ -35,6 +35,7 @@ from sydb_lib.observe import (
     read_follow_step,
     save_follow_cursor,
     sys_lsof,
+    sys_mem,
     sys_ps,
 )
 from sydb_lib.protocol import ProtocolError, SydbError
@@ -242,6 +243,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ps = sub.add_parser("ps")
     p_ps.add_argument("--pid", type=int)
     p_ps.add_argument("--grep", default="")
+
+    sub.add_parser("mem")
 
     p_lsof = sub.add_parser("lsof")
     p_lsof.add_argument("substr")
@@ -674,6 +677,9 @@ def _dispatch(args) -> int:
         def shell_cmd(self, cmd: str, timeout_ms: int = 5000):
             return call_board("shell_cmd", cmd=cmd, timeout_ms=timeout_ms)
 
+        def mem_info(self):
+            return call_board("mem_info")
+
     def _obs_client():
         if use_daemon:
             return nullcontext(_ObsProxy())
@@ -713,6 +719,10 @@ def _dispatch(args) -> int:
     if args.cmd == "ps":
         with _obs_client() as cli:
             _emit(sys_ps(cli, pid=args.pid, grep=args.grep), args.json)
+        return 0
+    if args.cmd == "mem":
+        with _obs_client() as cli:
+            _emit(sys_mem(cli), args.json)
         return 0
     if args.cmd == "lsof":
         with _obs_client() as cli:

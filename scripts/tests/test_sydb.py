@@ -9,7 +9,7 @@ from unittest import mock
 SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sylixos"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
-from sydb_lib import bootstrap, protocol as proto
+from sydb_lib import bootstrap, observe, protocol as proto
 from sydb_lib.serial_proxy import SerialHub, TelnetFilter
 
 
@@ -106,6 +106,7 @@ class TestSydbSkill(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("sync", r.stdout)
+        self.assertIn("mem", r.stdout)
         self.assertIn("gdb", r.stdout)
         self.assertIn("kprobe", r.stdout)
         ru = subprocess.run(
@@ -115,6 +116,24 @@ class TestSydbSkill(unittest.TestCase):
         )
         self.assertEqual(ru.returncode, 0, ru.stderr)
         self.assertIn("--module", ru.stdout)
+
+    def test_sys_mem_degrades_gracefully_on_event_full(self):
+        class FakeCli:
+            def mem_info(self):
+                return {
+                    "page_size": 65536,
+                    "phys": {"total": 4096, "used": 1024, "free": 3072},
+                    "kern": {"total": 2048, "used": 512, "free": 1536},
+                    "elapsed_us": 10,
+                }
+
+            def read_file(self, path: str, max_bytes: int = 65536):
+                raise proto.SydbError(1503, "Event full")
+
+        res = observe.sys_mem(FakeCli())
+        self.assertEqual(res["phys"]["free"], 3072)
+        self.assertEqual(res["objects"], {})
+        self.assertIn("Event full", res["objects_error"])
 
 
 if __name__ == "__main__":

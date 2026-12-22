@@ -21,6 +21,7 @@ PID_PATH = DAEMON_DIR / "hostd.pid"
 
 _BOARD_METHODS = {
     "ping",
+    "mem_info",
     "shutdown",
     "lease",
     "stat",
@@ -53,6 +54,7 @@ _BOARD_METHODS = {
 
 _IDEMPOTENT_METHODS = frozenset({
     "ping",
+    "mem_info",
     "stat",
     "list_dir",
     "read_file",

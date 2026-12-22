@@ -469,6 +469,45 @@ def sys_lsof(client, substr: str) -> dict:
     }
 
 
+def parse_proc_kernel_objects(text: str) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        name = parts[0]
+        if name.lower() == "object":
+            continue
+        try:
+            total = int(parts[1])
+            used = int(parts[2])
+            max_used = int(parts[3])
+        except ValueError:
+            continue
+        out[name] = {
+            "total": total,
+            "used": used,
+            "free": max(0, total - used),
+            "max_used": max_used,
+        }
+    return out
+
+
+def sys_mem(client) -> dict:
+    info = dict(client.mem_info())
+    objects: dict[str, dict[str, int]] = {}
+    objects_error = ""
+    try:
+        res = client.read_file("/proc/kernel/objects", max_bytes=16384)
+        objects = parse_proc_kernel_objects(_to_text(res.get("data", b"")))
+    except Exception as exc:
+        objects_error = str(exc)
+    info["objects"] = objects
+    if objects_error:
+        info["objects_error"] = objects_error
+    return info
+
+
 def _redact_text(text: str, secret_token: str = "") -> str:
     out = _TOKEN_FLAG_RE.sub(r"\1REDACTED", text)
     if secret_token and len(secret_token) >= 4:

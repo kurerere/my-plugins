@@ -24,6 +24,7 @@ _CAP_TABLE = (
     (proto.CAP_READ_MANY, "read_many"),
     (proto.CAP_FORWARD, "forward"),
     (proto.CAP_PROC_CTRL, "proc_ctrl"),
+    (proto.CAP_MEM_INFO, "mem_info"),
 )
 
 _SIZE_RE = re.compile(r"^(\d+)\s*(b|k|kb|kib|m|mb|mib)?$", re.IGNORECASE)
@@ -208,6 +209,28 @@ class BoardClient:
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
             "caps": caps,
             "caps_names": caps_names(caps),
+        }
+
+    def mem_info(self) -> dict:
+        items = self._call(proto.OP_MEM_INFO)
+        page_size = proto.tlv_get_u64(items, proto.TAG_MEM_PAGE_SIZE)
+        phys_total = proto.tlv_get_u64(items, proto.TAG_MEM_PHYS_TOTAL)
+        phys_free = proto.tlv_get_u64(items, proto.TAG_MEM_PHYS_FREE)
+        kern_total = proto.tlv_get_u64(items, proto.TAG_MEM_KERN_TOTAL)
+        kern_free = proto.tlv_get_u64(items, proto.TAG_MEM_KERN_FREE)
+        return {
+            "page_size": page_size,
+            "phys": {
+                "total": phys_total,
+                "used": max(0, phys_total - phys_free),
+                "free": phys_free,
+            },
+            "kern": {
+                "total": kern_total,
+                "used": max(0, kern_total - kern_free),
+                "free": kern_free,
+            },
+            "elapsed_us": proto.tlv_get_u64(items, proto.TAG_ELAPSED_US),
         }
 
     def lease(

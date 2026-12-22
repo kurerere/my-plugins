@@ -21,6 +21,16 @@ DEFAULT_REMOTE_BIN = f"{DEFAULT_REMOTE_DIR}/boardd"
 DEFAULT_WS_ROOT = "/tmp/sydb"
 DEFAULT_IDLE_TIMEOUT = 1800
 WS_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ANSI_CSI_STR_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_CSI_BYTES_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LOGIN_PROMPT_RE = re.compile(rb"(?:login|Login):\s*\Z")
+_PASS_PROMPT_RE = re.compile(rb"(?:Password|password):\s*\Z")
+_SHELL_READY_RE = re.compile(
+    rb"(?:login fail|Login fail|Login incorrect|Authentication failed|(?:^|[\r\n])[^\r\n]{0,256}(?:#|\$|=>|>)[ \t]*\Z)"
+)
+_PROMPT_TAIL_RE = re.compile(
+    r"(?:\[[^\]\r\n]*\]|(?:^|\s)[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\s\r\n]*)\s*[#$>]\s*$"
+)
 STATE_DIR = Path.home() / ".cache" / "sydb" / "boards"
 
 
@@ -259,14 +269,28 @@ def _probe_lease_active(host: str, port: int, token: str = "", timeout: float = 
         return False
 
 
-def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeout: float = 8.0) -> list[str]:
-    outputs: list[str] = []
+def _build_telnet_prompt_re(login_resp: bytes) -> re.Pattern[bytes]:
+    clean = _ANSI_CSI_BYTES_RE.sub(b"", login_resp)
+    text = clean.decode("utf-8", errors="replace")
+    last = text.replace("\r", "").split("\n")[-1].rstrip(" \t")
+    m = re.fullmatch(r"(\[[^:\]\r\n]+:)[^\r\n]*(\][#$>])", last)
+    if m:
+        pat = re.escape(m.group(1)) + r"[^\r\n]*" + re.escape(m.group(2)) + r"[ \t]*\Z"
+        return re.compile(pat.encode("utf-8"))
+    if last and last[-1] in ("#", "$", ">"):
+        pat = re.escape(last) + r"[ \t]*\Z"
+        return re.compile(pat.encode("utf-8"))
+    return re.compile(rb"(?:^|[\r\n])[^\r\n]{0,256}(?:#|\$|=>)[ \t]*\Z")
+
+
+@contextmanager
+def _telnet_session(host: str, user: str, password: str, timeout: float = 8.0):
     sock = socket.create_connection((host, 23), timeout=timeout)
     try:
         replies: list[bytes] = []
         flt = TelnetFilter(send_cb=replies.append, refuse_all=True)
 
-        def read_until(patterns: tuple[bytes, ...], wait: float) -> bytes:
+        def read_until(pattern: re.Pattern[bytes], wait: float) -> bytes:
             sock.settimeout(wait)
             buf = bytearray()
             end = time.monotonic() + wait
@@ -284,26 +308,221 @@ def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeo
                     replies.clear()
                 if clean:
                     buf.extend(clean)
-                data = bytes(buf)
-                if any(pat in data for pat in patterns):
-                    return data
+                data = _ANSI_CSI_BYTES_RE.sub(b"", bytes(buf))
+                if pattern.search(data):
+                    return bytes(buf)
             return bytes(buf)
 
-        read_until((b"login:", b"Login:"), 5.0)
+        read_until(_LOGIN_PROMPT_RE, 5.0)
         sock.sendall((user + "\r\n").encode("utf-8"))
-        read_until((b"Password:", b"password:"), 5.0)
+        read_until(_PASS_PROMPT_RE, 5.0)
         sock.sendall((password + "\r\n").encode("utf-8"))
         login_fail = (b"login fail", b"Login fail", b"Login incorrect", b"Authentication failed")
-        resp = read_until(login_fail + (b"#", b"$", b">"), 5.0)
+        resp = read_until(_SHELL_READY_RE, 5.0)
         if any(pat in resp for pat in login_fail):
             raise RuntimeError("telnet login failed")
-        for cmd in commands:
+        cmd_prompt_re = _build_telnet_prompt_re(resp)
+
+        def run_cmd(cmd: str, wait: float = 4.0) -> str:
             sock.sendall((cmd + "\r\n").encode("utf-8"))
-            out = read_until((b"#", b"$", b">"), 4.0)
-            outputs.append(out.decode("utf-8", errors="replace"))
+            out = read_until(cmd_prompt_re, wait)
+            return out.decode("utf-8", errors="replace")
+
+        yield run_cmd
     finally:
         sock.close()
+
+
+def _telnet_exec(host: str, user: str, password: str, commands: list[str], timeout: float = 8.0) -> list[str]:
+    outputs: list[str] = []
+    with _telnet_session(host, user, password, timeout=timeout) as run_cmd:
+        for cmd in commands:
+            outputs.append(run_cmd(cmd))
     return outputs
+
+
+def parse_tshell_ps(text: str) -> list[dict]:
+    rows: list[dict] = []
+    clean_text = _ANSI_CSI_STR_RE.sub("", text or "")
+    for raw_line in clean_text.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("---"):
+            continue
+        parts = s.split()
+        if len(parts) < 4:
+            continue
+        if parts[0].upper() == "NAME" and parts[2].upper() == "STAT":
+            continue
+        stat = parts[2]
+        if len(stat) != 1 or not stat.isalpha():
+            continue
+        if not parts[3].isdigit():
+            continue
+        pid = int(parts[3])
+        if pid <= 0:
+            continue
+        rows.append({
+            "name": parts[0],
+            "father": parts[1],
+            "stat": stat.upper(),
+            "pid": pid,
+        })
+    return rows
+
+
+def extract_telnet_cmdline(output: str, pid: int) -> str:
+    text = _ANSI_CSI_STR_RE.sub("", output or "").replace("\r", "").replace("\x00", " ")
+    echo_cmd = f"cat /proc/{pid}/cmdline"
+    skipped_echo = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if not skipped_echo and (s == echo_cmd or s.endswith(echo_cmd)):
+            skipped_echo = True
+            continue
+        cleaned = _PROMPT_TAIL_RE.sub("", s).strip()
+        cleaned = re.sub(r"[#$>]\s*$", "", cleaned).strip()
+        if not cleaned:
+            continue
+        return cleaned
+    return ""
+
+
+def is_matching_boardd_cmdline(cmdline: str, remote_bin: str = DEFAULT_REMOTE_BIN) -> bool:
+    target = posixpath.normpath(remote_bin or DEFAULT_REMOTE_BIN)
+    target_name = posixpath.basename(target)
+    target_dir = posixpath.dirname(target) or DEFAULT_REMOTE_DIR
+    target_pidfile = f"{target_dir}/boardd.pid"
+    cleaned = (cmdline or "").replace("\x00", " ").strip()
+    if not cleaned:
+        return False
+    tokens = cleaned.split()
+    if not tokens:
+        return False
+    if posixpath.normpath(tokens[0]) == target:
+        return True
+    if posixpath.basename(tokens[0]) != target_name:
+        return False
+    for idx in range(1, len(tokens) - 1):
+        flag = tokens[idx]
+        val = posixpath.normpath(tokens[idx + 1])
+        if flag == "--pidfile" and val == target_pidfile:
+            return True
+        if flag == "--self-dir" and val == target_dir:
+            return True
+    return False
+
+
+def find_stale_boardd_pids(
+    ps_rows: list[dict],
+    cmdlines: dict[int, str],
+    remote_bin: str = DEFAULT_REMOTE_BIN,
+    exclude_pids: set[int] | tuple[int, ...] = (),
+) -> list[int]:
+    target = posixpath.normpath(remote_bin or DEFAULT_REMOTE_BIN)
+    target_name = posixpath.basename(target)
+    excluded = {int(p) for p in exclude_pids if int(p) > 0}
+    matched: set[int] = set()
+    for row in ps_rows:
+        pid = int(row.get("pid", 0))
+        if pid <= 0 or pid in excluded:
+            continue
+        if str(row.get("stat", "")).upper() == "Z":
+            continue
+        if str(row.get("name", "")) != target_name:
+            continue
+        if is_matching_boardd_cmdline(cmdlines.get(pid, ""), target):
+            matched.add(pid)
+    return sorted(matched)
+
+
+def _cleanup_stale_boardd_in_session(
+    run_cmd,
+    remote_bin: str = DEFAULT_REMOTE_BIN,
+    exclude_pids: set[int] | tuple[int, ...] = (),
+    sleep_fn=time.sleep,
+) -> list[int]:
+    target = posixpath.normpath(remote_bin or DEFAULT_REMOTE_BIN)
+    target_name = posixpath.basename(target)
+    excluded = {int(p) for p in exclude_pids if int(p) > 0}
+    rows = parse_tshell_ps(run_cmd("ps"))
+    cand_pids = sorted({
+        row["pid"]
+        for row in rows
+        if row["name"] == target_name and row["stat"] != "Z" and row["pid"] not in excluded
+    })
+    if not cand_pids:
+        return []
+    cmdlines: dict[int, str] = {}
+    for pid in cand_pids:
+        cmdlines[pid] = extract_telnet_cmdline(run_cmd(f"cat /proc/{pid}/cmdline"), pid)
+    matched = find_stale_boardd_pids(rows, cmdlines, remote_bin=target, exclude_pids=excluded)
+    if not matched:
+        return []
+    for pid in matched:
+        run_cmd(f"kill -n 15 {pid}")
+    sleep_fn(0.15)
+    rows_after = parse_tshell_ps(run_cmd("ps"))
+    alive_set = {
+        row["pid"]
+        for row in rows_after
+        if row["name"] == target_name and row["stat"] != "Z"
+    }
+    still_alive = [pid for pid in matched if pid in alive_set]
+    killed_9 = False
+    for pid in still_alive:
+        cur_cmd = extract_telnet_cmdline(run_cmd(f"cat /proc/{pid}/cmdline"), pid)
+        if is_matching_boardd_cmdline(cur_cmd, target):
+            run_cmd(f"kill -n 9 {pid}")
+            killed_9 = True
+    if killed_9:
+        sleep_fn(0.1)
+    return matched
+
+
+def cleanup_stale_boardd_via_telnet(
+    host: str,
+    user: str = "",
+    password: str = "",
+    remote_bin: str = DEFAULT_REMOTE_BIN,
+    exclude_pids: set[int] | tuple[int, ...] = (),
+    timeout: float = 8.0,
+) -> list[int]:
+    use_user = user or os.environ.get("SYLIXOS_USER", "root")
+    use_pass = password or os.environ.get("SYLIXOS_PASSWORD", "root")
+    with _telnet_session(host, use_user, use_pass, timeout=timeout) as run_cmd:
+        return _cleanup_stale_boardd_in_session(run_cmd, remote_bin=remote_bin, exclude_pids=exclude_pids)
+
+
+def shutdown_stale_boardd_via_telnet(
+    host: str,
+    user: str = "",
+    password: str = "",
+    remote_bin: str = "",
+    keep_files: bool = False,
+    timeout: float = 8.0,
+) -> dict:
+    with _host_lock(host):
+        use_user = user or os.environ.get("SYLIXOS_USER", "root")
+        use_pass = password or os.environ.get("SYLIXOS_PASSWORD", "root")
+        saved = load_board_state(host)
+        target_bin = posixpath.normpath(remote_bin or saved.get("remote_bin") or DEFAULT_REMOTE_BIN)
+        remote_dir = posixpath.dirname(target_bin) or DEFAULT_REMOTE_DIR
+        with _telnet_session(host, use_user, use_pass, timeout=timeout) as run_cmd:
+            cleaned = _cleanup_stale_boardd_in_session(run_cmd, remote_bin=target_bin)
+            if not keep_files and cleaned:
+                run_cmd(f"rm -f {remote_dir}/boardd.pid")
+        clear_board_state(host)
+        return {
+            "ok": True,
+            "already_stopped": True,
+            "keep_files": bool(keep_files),
+            "removed": 0,
+            "workspaces_removed": 0,
+            "kprobe_unloaded": False,
+            "cleaned_stale_pids": cleaned,
+        }
 
 
 def detect_board_arch(host: str, user: str, password: str) -> str:
@@ -363,7 +582,7 @@ def ensure_boardd(
             raise FileNotFoundError(f"boardd binary not found: {bin_path}")
 
         stage_swap = (force or need_upgrade) and old_info is not None
-        upload_path = f"{remote_bin}.new" if stage_swap else remote_bin
+        upload_path = f"{remote_bin}.new"
         _ftp_upload(host, user, password, bin_path, upload_path)
 
         if stage_swap:
@@ -377,20 +596,27 @@ def ensure_boardd(
                     timeout=1.0,
                     fixed_seq=True,
                 )
-                time.sleep(0.2)
+                stop_deadline = time.monotonic() + 1.5
+                while time.monotonic() < stop_deadline:
+                    if not _tcp_port_open(host, use_port, timeout=0.15):
+                        break
+                    time.sleep(0.05)
             except Exception:
                 pass
 
         new_token = token or secrets.token_hex(16)
         use_idle = max(0, int(idle_timeout))
-        remote_dir = posixpath.dirname(remote_bin) or DEFAULT_REMOTE_DIR
+        remote_dir = posixpath.dirname(posixpath.normpath(remote_bin)) or DEFAULT_REMOTE_DIR
         launch = (
             f"{remote_bin} --port {use_port} --token {new_token} "
             f"--pidfile {remote_dir}/boardd.pid --self-dir {remote_dir} "
             f"--idle-timeout {use_idle}&"
         )
-        cmds = [f"rm -f {remote_bin}", f"mv {upload_path} {remote_bin}", f"chmod 755 {remote_bin}", launch] if stage_swap else [f"chmod 755 {remote_bin}", launch]
-        _telnet_exec(host, user, password, cmds)
+        cmds = [f"rm -f {remote_bin}", f"mv {upload_path} {remote_bin}", f"chmod 755 {remote_bin}", launch]
+        with _telnet_session(host, user, password) as run_cmd:
+            cleaned_stale_pids = _cleanup_stale_boardd_in_session(run_cmd, remote_bin=remote_bin)
+            for cmd in cmds:
+                run_cmd(cmd)
 
         deadline = time.monotonic() + 5.0
         info = None
@@ -419,6 +645,7 @@ def ensure_boardd(
             "arch": detected_arch,
             "bootstrapped": True,
             "upgraded": need_upgrade,
+            "cleaned_stale_pids": cleaned_stale_pids,
             "info": info,
         }
 

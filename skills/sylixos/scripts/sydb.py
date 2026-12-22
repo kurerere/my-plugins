@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import errno
 import ftplib
 import json
 import os
@@ -21,8 +22,9 @@ from sydb_lib.bootstrap import (
     load_board_state,
     reboot_and_wait,
     resolve_workspace_path,
+    shutdown_stale_boardd_via_telnet,
 )
-from sydb_lib.client import BoardClient, parse_size_bytes
+from sydb_lib.client import BoardClient, parse_signal, parse_size_bytes
 from sydb_lib.daemon import daemon_call, daemon_running, serve_forever
 from sydb_lib.forward import LocalForwarder, RemoteForwarder
 from sydb_lib.gdb_mi import gdb_inspect
@@ -162,13 +164,20 @@ def _direct_serial(target: str):
         hub.stop()
 
 
+def _parse_signal_arg(val: str) -> int:
+    try:
+        return parse_signal(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _add_kill_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("pid", type=int)
     subparser.add_argument(
         "--signal",
-        type=int,
+        type=_parse_signal_arg,
         default=15,
-        help="SylixOS signals: SIGUSR1=30, SIGUSR2=31 (10=SIGBUS, 12=SIGUNUSED2)",
+        help="Signal number or SylixOS name: HUP=1, INT=2, KILL=9, TERM=15, USR1=30, USR2=31 (optional SIG prefix)",
     )
     subparser.add_argument("--match", default="")
     subparser.add_argument("--pgroup", action="store_true")
@@ -701,7 +710,27 @@ def _dispatch(args) -> int:
         _emit(call_board("ping"), args.json)
         return 0
     if args.cmd == "shutdown":
-        _emit(call_board("shutdown", keep_files=args.keep_files), args.json)
+        if use_daemon:
+            _emit(call_board("shutdown", keep_files=args.keep_files), args.json)
+        else:
+            cli = BoardClient(args.board, args.port, args.token, arch=args.arch)
+            fallback = False
+            try:
+                cli.connect(auto_bootstrap=False)
+                res = cli.shutdown(keep_files=args.keep_files)
+            except SydbError as exc:
+                if exc.code != errno.EACCES:
+                    raise
+                fallback = True
+            except (OSError, ProtocolError, ValueError):
+                if cli.sock is not None:
+                    raise
+                fallback = True
+            finally:
+                cli.close()
+            if fallback:
+                res = shutdown_stale_boardd_via_telnet(args.board, keep_files=args.keep_files)
+            _emit(res, args.json)
         return 0
     if args.cmd == "lease":
         _emit(

@@ -156,6 +156,37 @@ class TestSydbSkill(unittest.TestCase):
         parsed = json.loads(out.getvalue())
         self.assertEqual(parsed, {"count": 1, "entries": entries})
 
+    def test_cli_kill_supports_symbolic_and_numeric_signals(self):
+        p = sydb_cli.build_parser()
+        self.assertEqual(p.parse_args(["--board", "192.168.5.102", "kill", "42", "--signal", "KILL"]).signal, 9)
+        self.assertEqual(p.parse_args(["--board", "192.168.5.102", "kill", "42", "--signal", "SIGTERM"]).signal, 15)
+        self.assertEqual(p.parse_args(["--board", "192.168.5.102", "kill", "42", "--signal", "usr1"]).signal, 30)
+        self.assertEqual(p.parse_args(["--board", "192.168.5.102", "proc", "kill", "42", "--signal", "SIGUSR2"]).signal, 31)
+        self.assertEqual(p.parse_args(["--board", "192.168.5.102", "kill", "42", "--signal", "9"]).signal, 9)
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as ctx:
+                p.parse_args(["--board", "192.168.5.102", "kill", "42", "--signal", "NOPE"])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_stale_boardd_matching_filters_other_paths_and_zombies(self):
+        ps_out = "\n".join([
+            "      NAME            FATHER      STAT  PID   GRP    MEMORY    UID   GID   USER",
+            "---------------- ---------------- ---- ----- ----- ---------- ----- ----- ------",
+            "kernel           <orphan>         R        0     0       0KB     0     0 root",
+            "boardd           <orphan>         R      331   331     896KB     0     0 root",
+            "boardd           <orphan>         Z      332   332       0KB     0     0 root",
+            "boardd           <orphan>         R      410   410     512KB     0     0 root",
+            "boardd           <orphan>         R      500   500     896KB     0     0 root",
+        ])
+        rows = bootstrap.parse_tshell_ps(ps_out)
+        cmdlines = {
+            331: "/tmp/.sydb/boardd --port 23987 --token old",
+            332: "/tmp/.sydb/boardd --port 23987 --token z",
+            410: "/apps/other/boardd --port 23987",
+            500: "/tmp/.sydb/boardd --port 23987 --token cur",
+        }
+        self.assertEqual(bootstrap.find_stale_boardd_pids(rows, cmdlines, exclude_pids={500}), [331])
+
 
 if __name__ == "__main__":
     unittest.main()

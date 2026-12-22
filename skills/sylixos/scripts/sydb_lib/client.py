@@ -1,17 +1,21 @@
 import errno
 import os
+import posixpath
 import re
 import socket
 import struct
+import time
 import zlib
 from pathlib import Path
 
 from . import protocol as proto
 from .bootstrap import (
     DEFAULT_PORT,
+    DEFAULT_REMOTE_BIN,
     DEFAULT_REMOTE_DIR,
     clear_board_state,
     ensure_boardd,
+    is_matching_boardd_cmdline,
     load_board_state,
     local_boardd_sha256,
     repo_default_kprobe,
@@ -38,6 +42,38 @@ _SIZE_MULT = {
     "mb": 1024 * 1024,
     "mib": 1024 * 1024,
 }
+
+SYLIXOS_SIGNALS = {
+    "HUP": 1,
+    "INT": 2,
+    "KILL": 9,
+    "TERM": 15,
+    "USR1": 30,
+    "USR2": 31,
+}
+
+_PROC_ZOMBIE_RE = re.compile(r"\bstate\s*[:=]\s*Z\b", re.IGNORECASE)
+
+
+def parse_signal(val: int | str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"invalid signal: {val!r}")
+    if isinstance(val, int):
+        return val
+    if not isinstance(val, str):
+        raise ValueError(f"invalid signal: {val!r}")
+    s = val.strip()
+    if not s:
+        raise ValueError("invalid signal: empty string")
+    if re.fullmatch(r"[+-]?\d+", s):
+        return int(s)
+    name = s.upper()
+    if name.startswith("SIG") and len(name) > 3:
+        name = name[3:]
+    if name in SYLIXOS_SIGNALS:
+        return SYLIXOS_SIGNALS[name]
+    supported = ", ".join(f"{k}({v})" for k, v in SYLIXOS_SIGNALS.items())
+    raise ValueError(f"unsupported signal {val!r}; expected integer or SylixOS signal name: {supported}")
 
 
 def parse_size_bytes(val: int | str | None) -> int:
@@ -262,7 +298,100 @@ class BoardClient:
             "expires_us": proto.tlv_get_u64(items, proto.TAG_LEASE_EXPIRES_US),
         }
 
+    def _read_proc_texts(self, paths: list[str], max_bytes: int = 4096) -> dict[str, str]:
+        out: dict[str, str] = {}
+        if not paths:
+            return out
+        fallback = False
+        for i in range(0, len(paths), 64):
+            chunk = paths[i:i + 64]
+            try:
+                entries = self.read_many(chunk, max_bytes=max_bytes)
+            except proto.SydbError:
+                fallback = True
+                break
+            for ent in entries:
+                p = ent.get("path", "")
+                if p and ent.get("status", 0) == 0:
+                    raw = ent.get("data", b"")
+                    out[p] = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        if not fallback:
+            return out
+        for p in paths:
+            if p in out:
+                continue
+            try:
+                res = self.read_file(p, max_bytes=max_bytes)
+                raw = res.get("data", b"")
+                out[p] = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            except (proto.SydbError, ValueError):
+                pass
+        return out
+
+    def cleanup_stale_boardd(self, remote_bin: str = "", self_pid: int = 0) -> list[int]:
+        saved = load_board_state(self.host)
+        target_bin = posixpath.normpath(remote_bin or saved.get("remote_bin") or DEFAULT_REMOTE_BIN)
+        info = self.ping()
+        cur_pid = int(self_pid) if self_pid > 0 else int(info.get("pid", 0))
+        if cur_pid <= 0:
+            return []
+        use_match = target_bin if (info.get("caps", 0) & proto.CAP_KILL_MATCH) else ""
+        listed = self.list_dir("/proc", max_depth=1)
+        cand_pids = sorted({
+            int(name)
+            for ent in listed.get("entries", [])
+            for name in (posixpath.basename(ent.get("path", "").rstrip("/")),)
+            if ent.get("is_dir") and name.isdigit() and int(name) > 0 and int(name) != cur_pid
+        })
+        if not cand_pids:
+            return []
+        paths: list[str] = []
+        for p in cand_pids:
+            paths.append(f"/proc/{p}/cmdline")
+            paths.append(f"/proc/{p}/state")
+        texts = self._read_proc_texts(paths, max_bytes=4096)
+        stale_pids: list[int] = []
+        for p in cand_pids:
+            st_text = texts.get(f"/proc/{p}/state", "")
+            if st_text and _PROC_ZOMBIE_RE.search(st_text):
+                continue
+            cmd_text = texts.get(f"/proc/{p}/cmdline", "")
+            if is_matching_boardd_cmdline(cmd_text, target_bin):
+                stale_pids.append(p)
+        if not stale_pids:
+            return []
+        signaled: list[int] = []
+        for p in stale_pids:
+            try:
+                self.proc_kill(p, sig=15, match=use_match, pgroup=False)
+                signaled.append(p)
+            except proto.SydbError:
+                pass
+        remaining = list(signaled)
+        deadline = time.monotonic() + 0.5
+        while remaining and time.monotonic() < deadline:
+            time.sleep(0.05)
+            next_rem: list[int] = []
+            for p in remaining:
+                try:
+                    self.proc_kill(p, sig=0, match=use_match, pgroup=False)
+                    next_rem.append(p)
+                except proto.SydbError:
+                    pass
+            remaining = next_rem
+        for p in remaining:
+            try:
+                self.proc_kill(p, sig=9, match=use_match, pgroup=False)
+            except proto.SydbError:
+                pass
+        return signaled
+
     def shutdown(self, keep_files: bool = False) -> dict:
+        cleaned_stale_pids: list[int] = []
+        try:
+            cleaned_stale_pids = self.cleanup_stale_boardd()
+        except (proto.SydbError, ValueError):
+            cleaned_stale_pids = []
         payload = proto.tlv_u8(proto.TAG_KEEP_FILES, 1 if keep_files else 0)
         items = self._call(proto.OP_SHUTDOWN, payload)
         self.close()
@@ -273,6 +402,7 @@ class BoardClient:
             "removed": proto.tlv_get_u32(items, proto.TAG_COUNT),
             "workspaces_removed": proto.tlv_get_u32(items, proto.TAG_WS_REMOVED),
             "kprobe_unloaded": bool(proto.tlv_get_u8(items, proto.TAG_KPROBE_UNLOADED)),
+            "cleaned_stale_pids": cleaned_stale_pids,
         }
 
     def ws_create(self, ws_id: str = "") -> dict:
@@ -798,8 +928,9 @@ class BoardClient:
             })
         return out
 
-    def proc_kill(self, pid: int, sig: int = 15, match: str = "", pgroup: bool = False) -> dict:
-        p = bytearray(proto.tlv_u32(proto.TAG_PID, pid) + proto.tlv_i32(proto.TAG_SIGNAL, sig))
+    def proc_kill(self, pid: int, sig: int | str = 15, match: str = "", pgroup: bool = False) -> dict:
+        sig_num = parse_signal(sig)
+        p = bytearray(proto.tlv_u32(proto.TAG_PID, pid) + proto.tlv_i32(proto.TAG_SIGNAL, sig_num))
         if match:
             p += proto.tlv_str(proto.TAG_MATCH, match)
         if pgroup:

@@ -1,4 +1,5 @@
 import base64
+import errno
 import ftplib
 import json
 import os
@@ -8,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from .bootstrap import DEFAULT_PORT, load_board_state
+from .bootstrap import DEFAULT_PORT, load_board_state, shutdown_stale_boardd_via_telnet
 from .client import BoardClient
 from .forward import LocalForwarder, RemoteForwarder
 from . import protocol as proto
@@ -124,6 +125,51 @@ def _encode_result(method: str, res):
     return res
 
 
+def _handle_shutdown_call(state: _State, host: str, port: int, cli: BoardClient, keep_files: bool) -> dict:
+    def _fallback_telnet() -> dict:
+        cli.close()
+        try:
+            res = shutdown_stale_boardd_via_telnet(host, keep_files=keep_files)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        with state.mu:
+            state.clients.pop((host, port), None)
+        return {"ok": True, "data": res}
+
+    if cli.sock is not None:
+        try:
+            res = cli.shutdown(keep_files=keep_files)
+            with state.mu:
+                state.clients.pop((host, port), None)
+            return {"ok": True, "data": res}
+        except SydbError as exc:
+            if exc.code == errno.EACCES:
+                return _fallback_telnet()
+            return {"ok": False, "code": exc.code, "error": exc.message}
+        except (OSError, proto.ProtocolError):
+            cli.close()
+        except (ValueError, RuntimeError, ftplib.Error) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    try:
+        cli.connect(auto_bootstrap=False)
+    except (OSError, SydbError, proto.ProtocolError, ValueError):
+        return _fallback_telnet()
+
+    try:
+        res = cli.shutdown(keep_files=keep_files)
+        with state.mu:
+            state.clients.pop((host, port), None)
+        return {"ok": True, "data": res}
+    except SydbError as exc:
+        if exc.code == errno.EACCES:
+            return _fallback_telnet()
+        return {"ok": False, "code": exc.code, "error": exc.message}
+    except (OSError, proto.ProtocolError, ValueError, RuntimeError, ftplib.Error) as exc:
+        cli.close()
+        return {"ok": False, "error": str(exc)}
+
+
 def _handle_board_call(state: _State, req: dict) -> dict:
     host = req["host"]
     port = int(req.get("port", DEFAULT_PORT))
@@ -136,6 +182,8 @@ def _handle_board_call(state: _State, req: dict) -> dict:
     lock, cli = _get_client_entry(state, host, port, token, arch)
     retryable = method in _IDEMPOTENT_METHODS
     with lock:
+        if method == "shutdown":
+            return _handle_shutdown_call(state, host, port, cli, bool(kwargs.get("keep_files", False)))
         last_exc: Exception | None = None
         for attempt in range(2):
             sent = False

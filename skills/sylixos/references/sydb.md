@@ -12,8 +12,8 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 
 ### 生命周期与工作区
 - `ping`：返回 `version`、`arch`、`pid`、`caps`、`caps_names`（含 `kprobe`/`kill_match`/`lease`/`read_many`/`forward`/`proc_ctrl`/`mem_info`）。
-- `bootstrap [--force] [--idle-timeout 1800]`：按目标架构检查或强制重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`；本地二进制 SHA-256 变化时在 per-host 文件锁保护下自动升级——若远端持有活跃 `lease` 则延迟升级并保留旧 `boardd`（返回 `upgrade_deferred_by_lease: true`），否则先通过 FTP 上传 `.new` 暂存，成功后再停旧并 `mv` 切换，避免认证/上传失败误杀健康进程。`--idle-timeout` 设置空闲自退秒数（`0` 关闭）。
-- `shutdown [--keep-files]`：有界等待进行中请求与关闭所有转发后退出；默认自动卸载 `board_probe.ko`、删除受管 `/tmp/sydb/*` 与 `/tmp/.sydb`，传 `--keep-files` 仅停进程。收尾直接执行 `shutdown`，切勿提前手动 `rm -r /tmp/.sydb`。
+- `bootstrap [--force] [--idle-timeout 1800]`：按目标架构检查或强制重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`；本地二进制 SHA-256 变化时在 per-host 文件锁保护下自动升级——若远端持有活跃 `lease` 则延迟升级并保留旧 `boardd`（返回 `upgrade_deferred_by_lease: true`），否则先通过 FTP 上传 `.new` 暂存，优雅停旧后再在同一 Telnet 会话内通过 `ps` 与 `/proc/<pid>/cmdline` 二次核验，自动清理同路径的历史残留 `boardd` 孤儿进程（不误杀其他路径服务，返回 `cleaned_stale_pids`）并 `mv` 切换。`--idle-timeout` 设置空闲自退秒数（`0` 关闭）。
+- `shutdown [--keep-files]`：先通过当前连接扫描 `/proc`（排除自身并经 `cmdline` 校验）清理同路径历史残留 `boardd` 孤儿进程（返回 `cleaned_stale_pids`），再有界等待进行中请求与关闭所有转发后退出；默认自动卸载 `board_probe.ko`、删除受管 `/tmp/sydb/*` 与 `/tmp/.sydb`，传 `--keep-files` 仅停进程。若当前 `boardd` 已不可达或无凭据（`EACCES`），不重新拉起而是直接经 Telnet 扫描清理残留孤儿与本地 state。收尾直接执行 `shutdown`，切勿提前手动 `rm -r /tmp/.sydb`。
 - `reboot [--wait-ready 60] [--power-cmd CMD] [--idle-timeout 1800]`：直连执行重启（传 `--power-cmd` 走外部复位命令；否则 boardd 可达时发 `sync`+`reboot`，不可达时走 Telnet），等待旧端口断开并确认 `new_pid != old_pid` 后刷新本地 state。
 - `lease <status|acquire|renew|release> [--owner STR] [--id STR] [--note STR] [--ttl-ms 60000]`：纯内存态租约；有效期内阻止空闲自退，冲突时返回 `EBUSY` 与当前持有者信息。`boardd` 重启自动清空。
 - `tmp create [ws_id]` / `tmp ls` / `tmp rm [ws_id] [--all]` / `tmp clean`：管理 `/tmp/sydb/<id>` 托管临时工作区；配合全局 `--workspace <id>` 时相对路径自动映射至该目录，绝对路径不变。
@@ -48,10 +48,10 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 
 ### 进程与 Shell
 - `exec [--cwd DIR] [--env K=V]... [--stack-size SIZE] [--timeout 30000] [--grep PAT] [-i] [--head N] [--tail N] [--max-bytes 262144] -- <argv...>`：独立进程组运行，超时自动清理整组子孙进程。`--stack-size` 指定栈大小（如 `2M`/`8M`），未指定时默认取 `max(当前 shstack, 256 KiB)`，不再受 `boardd` 线程 128 KiB 限制。长批处理或需中途实时看输出改用 `proc spawn --log` + `read --follow --cursor`。
-- `shell <cmd> [--timeout 5000] [--grep PAT] [-i] [--head N] [--tail N] [--max-bytes 262144]`：超时上限 `300000 ms`，客户端 socket 超时随 `--timeout` 自动延长。裸 `help` 自动改走 `help *`（受限容器失败时自动回退）以避开 ttinyShell 分页提示 `Press <ENTER> to continue` 与未初始化 stdin 导致的截断/漏匹配；仍需避免其他依赖交互 stdin 的内建命令（如目标已存在且未加 `-f` 的 `cp`/`mv`、`fdisk`），文件操作优先用 `sydb` 原生 `mv`/`put`/`rm`。`LW_CFG_MAX_EVENTS` 耗尽时 `shell` 报 `1503: Event full`，改用 `mem` 或 `read /proc/...`。
+- `shell <cmd> [--timeout 5000] [--grep PAT] [-i] [--head N] [--tail N] [--max-bytes 262144]`：超时上限 `300000 ms`，客户端 socket 超时随 `--timeout` 自动延长。底层走 SylixOS `ttinyShell`，不支持 `&&`、`||`、`;` 等 POSIX 复合命令串，需拆条执行（批处理请上传 `shfile` 或改用 `exec`）。裸 `help` 自动改走 `help *`（受限容器失败时自动回退）以避开 ttinyShell 分页提示 `Press <ENTER> to continue` 与未初始化 stdin 导致的截断/漏匹配；仍需避免其他依赖交互 stdin 的内建命令（如目标已存在且未加 `-f` 的 `cp`/`mv`、`fdisk`），文件操作优先用 `sydb` 原生 `mv`/`put`/`rm`。`LW_CFG_MAX_EVENTS` 耗尽时 `shell` 报 `1503: Event full`，改用 `mem` 或 `read /proc/...`。
 - `proc spawn [--cwd DIR] [--env K=V]... [--stack-size SIZE] [--log PATH] -- <argv...>`：指定 `--log` 时自动创建父目录，`--stack-size` 规则同 `exec`。
 - `proc status [--pid N]`：不传 `--pid` 返回全部受管进程列表，含已自然退出进程的 `exit_code`。
-- `kill <pid> [--signal 15] [--match STR] [--pgroup]`（及 `proc kill`）：杀进程优先用此命令，避免混用 Linux `kill -9` 与 SylixOS `ttinyShell` `kill -n <sig>`。传 `--match` 时校验 `/proc/<pid>/cmdline` 子串匹配后才发送信号并返回匹配到的 `cmd`；传 `--pgroup` 时按进程组发信号并拒绝命中 `boardd` 所在进程组；拒绝杀 `boardd` 自身。SylixOS 信号号：`SIGUSR1=30`、`SIGUSR2=31`（`10=SIGBUS`、`12=SIGUNUSED2`），仅放行 `0, SIGHUP(1), SIGINT(2), SIGKILL(9), SIGTERM(15), SIGUSR1(30), SIGUSR2(31)`。
+- `kill <pid> [--signal 15] [--match STR] [--pgroup]`（及 `proc kill`）：杀进程优先用此命令，避免混用 Linux `kill -9` 与 SylixOS `ttinyShell` `kill -n <sig>`。`--signal` 同时支持数字与不区分大小写的符号名（`HUP`/`INT`/`KILL`/`TERM`/`USR1`/`USR2`，可选 `SIG` 前缀），并按 SylixOS 编号映射（`SIGUSR1=30`、`SIGUSR2=31`，`10=SIGBUS`、`12=SIGUNUSED2`）；`boardd` 仅放行 `0, SIGHUP(1), SIGINT(2), SIGKILL(9), SIGTERM(15), SIGUSR1(30), SIGUSR2(31)`。传 `--match` 时校验 `/proc/<pid>/cmdline` 子串匹配后才发送信号并返回匹配到的 `cmd`；传 `--pgroup` 时按进程组发信号并拒绝命中 `boardd` 所在进程组；拒绝杀 `boardd` 自身。
 
 ### 串口代理
 无需 `--board`，`hostd` 运行时直接调用 `send`/`tail` 会自动 attach（也可传 `--direct` 绕过 `hostd` 临时直连）。

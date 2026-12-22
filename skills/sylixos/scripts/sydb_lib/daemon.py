@@ -7,6 +7,7 @@ import socket
 import socketserver
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .bootstrap import DEFAULT_PORT, load_board_state, shutdown_stale_boardd_via_telnet
@@ -71,10 +72,14 @@ _IDEMPOTENT_METHODS = frozenset({
 })
 
 
+_MAX_EXTRA_CLIENTS_PER_BOARD = 3
+
+
 class _State:
     def __init__(self):
         self.mu = threading.Lock()
         self.clients: dict[tuple[str, int], tuple[threading.Lock, BoardClient]] = {}
+        self.extra_clients: dict[tuple[str, int], list[tuple[threading.Lock, BoardClient]]] = {}
         self.serials: dict[str, SerialHub] = {}
         self.forwards: dict[str, LocalForwarder | RemoteForwarder] = {}
         self.fwd_seq = 0
@@ -96,6 +101,53 @@ def _get_client_entry(state: _State, host: str, port: int, token: str, arch: str
             if arch:
                 entry[1].arch = arch
         return entry
+
+
+def _acquire_client_entry(
+    state: _State,
+    host: str,
+    port: int,
+    token: str,
+    arch: str = "",
+    allow_pool: bool = True,
+) -> tuple[threading.Lock, BoardClient]:
+    lock, cli = _get_client_entry(state, host, port, token, arch)
+    if not allow_pool:
+        lock.acquire()
+        return lock, cli
+    if lock.acquire(blocking=False):
+        return lock, cli
+    key = (host, port)
+    with state.mu:
+        pool = state.extra_clients.setdefault(key, [])
+        for elock, ecli in pool:
+            if elock.acquire(blocking=False):
+                if token:
+                    ecli.token = token
+                if arch:
+                    ecli.arch = arch
+                return elock, ecli
+        if len(pool) < _MAX_EXTRA_CLIENTS_PER_BOARD:
+            ecli = BoardClient(host, port, token or cli.token, arch=arch or cli.arch)
+            elock = threading.Lock()
+            elock.acquire()
+            pool.append((elock, ecli))
+            return elock, ecli
+    lock.acquire()
+    return lock, cli
+
+
+def _drop_board_clients(state: _State, host: str, port: int, skip_cli: BoardClient | None = None) -> None:
+    key = (host, port)
+    with state.mu:
+        state.clients.pop(key, None)
+        extras = state.extra_clients.pop(key, [])
+    for _, ecli in extras:
+        if ecli is not skip_cli:
+            try:
+                ecli.close()
+            except Exception:
+                pass
 
 
 def _decode_b64_fields(method: str, kwargs: dict) -> dict:
@@ -132,15 +184,13 @@ def _handle_shutdown_call(state: _State, host: str, port: int, cli: BoardClient,
             res = shutdown_stale_boardd_via_telnet(host, keep_files=keep_files)
         except (OSError, RuntimeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
-        with state.mu:
-            state.clients.pop((host, port), None)
+        _drop_board_clients(state, host, port, skip_cli=cli)
         return {"ok": True, "data": res}
 
     if cli.sock is not None:
         try:
             res = cli.shutdown(keep_files=keep_files)
-            with state.mu:
-                state.clients.pop((host, port), None)
+            _drop_board_clients(state, host, port, skip_cli=cli)
             return {"ok": True, "data": res}
         except SydbError as exc:
             if exc.code == errno.EACCES:
@@ -148,7 +198,7 @@ def _handle_shutdown_call(state: _State, host: str, port: int, cli: BoardClient,
             return {"ok": False, "code": exc.code, "error": exc.message}
         except (OSError, proto.ProtocolError):
             cli.close()
-        except (ValueError, RuntimeError, ftplib.Error) as exc:
+        except (ValueError, RuntimeError, *ftplib.all_errors) as exc:
             return {"ok": False, "error": str(exc)}
 
     try:
@@ -158,14 +208,13 @@ def _handle_shutdown_call(state: _State, host: str, port: int, cli: BoardClient,
 
     try:
         res = cli.shutdown(keep_files=keep_files)
-        with state.mu:
-            state.clients.pop((host, port), None)
+        _drop_board_clients(state, host, port, skip_cli=cli)
         return {"ok": True, "data": res}
     except SydbError as exc:
         if exc.code == errno.EACCES:
             return _fallback_telnet()
         return {"ok": False, "code": exc.code, "error": exc.message}
-    except (OSError, proto.ProtocolError, ValueError, RuntimeError, ftplib.Error) as exc:
+    except (OSError, proto.ProtocolError, ValueError, RuntimeError, *ftplib.all_errors) as exc:
         cli.close()
         return {"ok": False, "error": str(exc)}
 
@@ -179,34 +228,59 @@ def _handle_board_call(state: _State, req: dict) -> dict:
     if method not in _BOARD_METHODS:
         return {"ok": False, "error": f"unsupported method: {method}"}
     kwargs = _decode_b64_fields(method, req.get("kwargs") or {})
-    lock, cli = _get_client_entry(state, host, port, token, arch)
     retryable = method in _IDEMPOTENT_METHODS
-    with lock:
+    req_timeout_raw = req.get("timeout")
+    req_timeout = float(req_timeout_raw) if req_timeout_raw is not None else None
+    req_retries_raw = req.get("retries")
+    if retryable:
+        max_retries = max(0, min(5, int(req_retries_raw))) if req_retries_raw is not None else 1
+        max_attempts = 1 + max_retries
+    else:
+        max_attempts = 2
+    lock, cli = _acquire_client_entry(state, host, port, token, arch, allow_pool=(method != "shutdown"))
+    try:
         if method == "shutdown":
             return _handle_shutdown_call(state, host, port, cli, bool(kwargs.get("keep_files", False)))
         last_exc: Exception | None = None
-        for attempt in range(2):
+        raw_base = cli.__dict__.get("timeout", 30.0)
+        base_timeout = float(raw_base) if isinstance(raw_base, (int, float)) else 30.0
+        budget = req_timeout if (req_timeout is not None and req_timeout > 0) else base_timeout
+        t_start = time.monotonic()
+        has_temp_timeout = callable(getattr(type(cli), "_temp_timeout", None))
+        for attempt in range(max_attempts):
             sent = False
+            reused = cli.sock is not None
             try:
                 if cli.sock is None:
                     cli.connect(auto_bootstrap=True)
                 sent = True
-                res = getattr(cli, method)(**kwargs)
-                if method == "shutdown":
-                    with state.mu:
-                        state.clients.pop((host, port), None)
+                attempt_timeout: float | None = None
+                if has_temp_timeout:
+                    if req_timeout is not None and req_timeout > 0:
+                        rem = max(2.0, budget - (time.monotonic() - t_start))
+                        if retryable and attempt + 1 < max_attempts and budget >= 10.0:
+                            attempt_timeout = min(rem, max(5.0, budget / float(max_attempts)))
+                        else:
+                            attempt_timeout = rem
+                    elif retryable and reused and attempt + 1 < max_attempts and budget >= 10.0:
+                        attempt_timeout = max(5.0, budget / float(max_attempts))
+                ctx = cli._temp_timeout(attempt_timeout) if (has_temp_timeout and attempt_timeout is not None) else nullcontext()
+                with ctx:
+                    res = getattr(cli, method)(**kwargs)
                 return {"ok": True, "data": _encode_result(method, res)}
             except SydbError as exc:
                 return {"ok": False, "code": exc.code, "error": exc.message}
             except (OSError, proto.ProtocolError) as exc:
                 last_exc = exc
                 cli.close()
-                if attempt == 0 and (not sent or retryable):
+                if (attempt + 1 < max_attempts) and (not sent or retryable):
                     continue
                 break
-            except (ValueError, RuntimeError, ftplib.Error) as exc:
+            except (ValueError, RuntimeError, *ftplib.all_errors) as exc:
                 return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": str(last_exc)}
+    finally:
+        lock.release()
 
 
 def _get_or_attach_serial(state: _State, target: str) -> SerialHub:
@@ -370,6 +444,9 @@ def serve_forever(idle_seconds: int = 3600) -> None:
             state.serials.clear()
             clis = [cli for _, cli in state.clients.values()]
             state.clients.clear()
+            for pool in state.extra_clients.values():
+                clis.extend(cli for _, cli in pool)
+            state.extra_clients.clear()
         for fwd in fwds:
             fwd.stop()
         for hub in hubs:

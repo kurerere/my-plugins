@@ -17,17 +17,17 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `reboot [--wait-ready 60] [--power-cmd CMD] [--idle-timeout 1800]`：直连执行重启（传 `--power-cmd` 走外部复位命令；否则 boardd 可达时发 `sync`+`reboot`，不可达时走 Telnet），等待旧端口断开并确认 `new_pid != old_pid` 后刷新本地 state。
 - `lease <status|acquire|renew|release> [--owner STR] [--id STR] [--note STR] [--ttl-ms 60000]`：纯内存态租约；有效期内阻止空闲自退，冲突时返回 `EBUSY` 与当前持有者信息。`boardd` 重启自动清空。
 - `tmp create [ws_id]` / `tmp ls` / `tmp rm [ws_id] [--all]` / `tmp clean`：管理 `/tmp/sydb/<id>` 托管临时工作区；配合全局 `--workspace <id>` 时相对路径自动映射至该目录，绝对路径不变。
-- `daemon start | stop | status`：管理宿主侧 `hostd.sock` 池化守护；仅对只读幂等请求（含 `read_many`）失败重试 1 次，不重放 `lease` 与写/执行/控制请求。
+- `daemon start | stop | status`：管理宿主侧 `hostd.sock` 池化守护；主连接被慢请求（如 `exec`/`shell`）占用时自动启用每板最多 4 条并发辅助连接以消除 `read`/`proc_status` 队头阻塞；仅对只读幂等请求（含 `read_many`）做重连重试并按总预算拆分单次尝试超时（默认 socket 超时 `30s`，可通过 `SYDB_TIMEOUT` 覆盖），不重放 `lease` 与写/执行/控制请求。
 
 ### 文件、检索与追踪
 - `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要，返回 `{"count": N, "entries": [...]}` 对象格式。不存在的路径仍返回退出码 `0`，判存在性须检查各 `entries[i]["exists"]` 字段。
 - `ls <path> [--depth 1] [--glob PAT]`：递归列出目录项。
-- `read <path> [--offset N] [--len N] [--start-line N] [--end-line N] [--head N] [--tail N] [--max-bytes 262144]`：默认输出原始字节，`--json` 时按 UTF-8 替换解码。`--head N` 与 `--tail`/`--start-line`/`--end-line` 互斥。
-- `read <path> --follow [--interval 0.5] [--cursor FILE] [--max-polls 0] [--max-bytes 262144]`：基于 `stat`+`read` 与头部 SHA-256 指纹增量续读，自动检测日志截断/轮转并重置游标；直连运行，支持 `Ctrl-C` 退出。
+- `read <path> [--offset N] [--len N] [--start-line N] [--end-line N] [--head N] [--tail N] [--max-bytes 262144] [--timeout SEC] [--retries 1]`：默认输出原始字节，`--json` 时按 UTF-8 替换解码。`--head N` 与 `--tail`/`--start-line`/`--end-line` 互斥；`--offset` 命中文件尾时板端零分配直接返回空响应，适合高频轮询。
+- `read <path> --follow [--interval 0.5] [--cursor FILE] [--max-polls 0] [--max-bytes 262144] [--timeout SEC] [--retries 1]`：基于 `stat`+`read` 与头部 SHA-256 指纹增量续读，自动检测日志截断/轮转并重置游标；遇瞬时超时/断连按 `--retries` 自动重连恢复；直连运行，支持 `Ctrl-C` 退出。
 - `grep <pattern> <path> [-i] [-C N] [--max-matches 200] [--glob PAT]`：板端字面子串检索（不支持 `-E` 或正则），支持单文件与递归目录。
 - `write <path> [--data STR] [--from-file FILE] [--mode OCT] [--append] [--no-atomic]`：默认使用带线程安全唯一后缀的临时文件原子替换。
 - `patch <path> --old STR --new STR [--all]`：精准替换文本，未命中返回非零错误。
-- `rm <path...> [-r]`、`mkdir <path...> [--mode 0755]`（默认递归创建父目录，等价 `mkdir -p`，支持一次传入多个路径）、`mv <src> <dst>`、`chmod <oct_mode> <path>`。
+- `rm <path...> [-r] [--timeout SEC]`、`mkdir <path...> [--mode 0755]`（默认递归创建父目录，等价 `mkdir -p`，支持一次传入多个路径）、`mv <src> <dst>`、`chmod <oct_mode> <path>`。大目录在慢盘（如 HDD/TPSFS）递归删除时传 `--timeout` 延长等待。
 
 ### 观测与取证
 - `ps [--pid N] [--grep STR]`：批量读取 `/proc/<pid>/*`（优先 `OP_READ_MANY`），自动过滤 `/proc/self` 并脱敏 `cmdline` 中的 `--token`。列表模式省略 `fd_count`/`module_count`，仅 `--pid` 详情模式返回。
@@ -37,9 +37,10 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `snapshot --out <dir> [--pid N ...] [--log /path ...] [--with-kprobe]`：直连导出 `manifest.json`（含各子项 `ok`/`error`/字节上限）、`ps.json`、`net.json`、可选进程详情与日志 tail；自动脱敏 token/password 等敏感键与 cmdline 中的 `--token` 值。
 
 ### 传输与同步
-- `put <local> <remote> [--mode OCT] [--verify]`：单流 256 KiB 分块写入，原子 rename，`--verify` 返回板端 SHA-256。
-- `get <remote> <local> [--offset 0] [--len N] [--verify]`：支持区间读取与板端 SHA-256；失败时排空剩余帧确保长连接不失步。
-- `sync <local_dir> <remote_dir> [--delete]`：基于 size+CRC32 增量打包推送，保留可执行权限（如 `0755`）；`--delete` 清理远端多余文件。
+- `put <local> <remote> [--mode OCT] [--verify] [--timeout 120]`：单流 256 KiB 分块写入，原子 rename，`--verify` 返回板端 SHA-256。
+- `get <remote> <local> [--offset 0] [--len N] [--verify] [--timeout 120]`：支持区间读取与板端 SHA-256；失败时排空剩余帧确保长连接不失步。
+- `sync <local_dir> <remote_dir> [--delete] [--timeout 120] [--batch-files 256]`：基于 size+CRC32 增量分批推送，保留可执行权限（如 `0755`）。远端目标目录不存在时跳过本地 CRC32 与 `OP_SYNC_CHECK` 直接推送，否则按 `512` 文件分片校验、按 `--batch-files`（默认 `256`）与 `8 MiB` 上限分批 `OP_PUT_BUNDLE` 传输；单文件超 `4 GiB` 自动回退 `put`；`--delete` 在 `OP_LIST` 触及 `4096` 条截断上限时自动逐层扫描兜底。
+  - **大目录树最佳实践**：数千个以上小文件（如测试集源码树）首次冷部署到慢磁盘（如 HDD/TPSFS，单文件建写可达 `50~100ms`）时，优先在宿主机打 `.tar.gz` 单包，通过 `sydb put` 上传后在板端解压，后续局部改动再用 `sydb sync` 做增量同步；若确需直接 `sync` 大树，显式传足够大的 `--timeout`（如 `--timeout 600`）。
 
 ### 端口转发
 - `forward -L <[bind:]local_port:target_host:target_port>`：前台正向转发（默认 `bind=127.0.0.1`），直连 `boardd` `OP_TCP_DIAL`，`Ctrl-C` 优雅停止。

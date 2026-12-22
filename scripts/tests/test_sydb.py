@@ -1,8 +1,10 @@
+import ftplib
 import io
 import json
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from contextlib import redirect_stdout
@@ -13,7 +15,7 @@ SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sylixos"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
 import sydb as sydb_cli
-from sydb_lib import bootstrap, observe, protocol as proto
+from sydb_lib import bootstrap, client as client_mod, observe, protocol as proto
 from sydb_lib.serial_proxy import SerialHub, TelnetFilter
 
 
@@ -186,6 +188,60 @@ class TestSydbSkill(unittest.TestCase):
             500: "/tmp/.sydb/boardd --port 23987 --token cur",
         }
         self.assertEqual(bootstrap.find_stale_boardd_pids(rows, cmdlines, exclude_pids={500}), [331])
+
+    def test_reboot_and_wait_handles_ftp_all_errors_without_type_error(self):
+        attempts = {"n": 0}
+
+        def fake_ensure(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise ftplib.error_temp("421 temporary failure")
+            if attempts["n"] == 2:
+                raise EOFError("eof")
+            return {"info": {"pid": 77, "arch": "x86_64"}, "arch": "x86_64", "port": 23987, "token": "t", "bootstrapped": True}
+
+        with (
+            mock.patch.object(bootstrap, "load_board_state", return_value={"pid": 10, "port": 23987, "token": "t", "arch": "x86_64"}),
+            mock.patch.object(bootstrap, "probe_boardd", return_value={"pid": 10, "arch": "x86_64"}),
+            mock.patch.object(bootstrap, "_send_with_auth"),
+            mock.patch.object(bootstrap, "_tcp_port_open", side_effect=lambda h, p, timeout=0.5: p == 23),
+            mock.patch.object(bootstrap, "clear_board_state"),
+            mock.patch.object(bootstrap, "ensure_boardd", side_effect=fake_ensure),
+            mock.patch.object(bootstrap.time, "sleep"),
+        ):
+            res = bootstrap.reboot_and_wait("10.0.0.1", port=23987, wait_ready=10.0)
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(res["new_pid"], 77)
+
+    def test_sync_dir_cold_fast_path_and_cli_timeout_options(self):
+        cli = client_mod.BoardClient("127.0.0.1", 23987, timeout=30.0)
+        sent_batches = []
+        cli.stat = mock.MagicMock(return_value=[{"path": "/tmp/r", "exists": False}])
+        cli._call = mock.MagicMock(side_effect=AssertionError("OP_SYNC_CHECK should be skipped"))
+
+        def fake_send_batch(remote_dir, batch):
+            sent_batches.append(len(batch))
+            return len(batch), 100, 10
+
+        cli._send_bundle_batch = fake_send_batch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for i in range(5):
+                (root / f"f{i}.txt").write_text("x", encoding="utf-8")
+            res = cli.sync_dir(root, "/tmp/r", timeout=180.0, batch_files=2)
+        self.assertEqual(res["uploaded"], 5)
+        self.assertEqual(res["batches"], 3)
+        self.assertEqual(sent_batches, [2, 2, 1])
+
+        p = sydb_cli.build_parser()
+        a_sync = p.parse_args(["--board", "10.0.0.1", "sync", "./a", "/tmp/b", "--timeout", "300", "--batch-files", "64"])
+        self.assertEqual(a_sync.timeout, 300.0)
+        self.assertEqual(a_sync.batch_files, 64)
+        a_read = p.parse_args(["--board", "10.0.0.1", "read", "/tmp/log", "--timeout", "45", "--retries", "2"])
+        self.assertEqual(a_read.timeout, 45.0)
+        self.assertEqual(a_read.retries, 2)
+        a_rm = p.parse_args(["--board", "10.0.0.1", "rm", "-r", "/tmp/d", "--timeout", "180"])
+        self.assertEqual(a_rm.timeout, 180.0)
 
 
 if __name__ == "__main__":

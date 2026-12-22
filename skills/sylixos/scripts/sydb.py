@@ -53,6 +53,7 @@ _SUBCMD_VALUE_OPTS = frozenset({
     "--from-file", "--mode", "--old", "--new", "--cwd", "--env", "--timeout", "--stack-size",
     "--lines", "--wait", "--signal", "--match", "--elf", "--exec", "--break", "--eval",
     "--sysroot", "--max-frames", "--ko", "--module", "--top", "--name", "--addr", "--since",
+    "--retries", "--batch-files",
 })
 
 
@@ -310,6 +311,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--interval", type=float, default=0.5)
     p_read.add_argument("--cursor", default="")
     p_read.add_argument("--max-polls", type=int, default=0)
+    p_read.add_argument("--timeout", type=float, default=None)
+    p_read.add_argument("--retries", type=int, default=1)
 
     p_grep = sub.add_parser("grep")
     p_grep.add_argument("pattern")
@@ -336,6 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm = sub.add_parser("rm")
     p_rm.add_argument("paths", nargs="+")
     p_rm.add_argument("-r", "--recursive", action="store_true")
+    p_rm.add_argument("--timeout", type=float, default=None)
 
     p_mkdir = sub.add_parser("mkdir")
     p_mkdir.add_argument("paths", nargs="+")
@@ -354,6 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_put.add_argument("remote")
     p_put.add_argument("--mode", default="")
     p_put.add_argument("--verify", action="store_true")
+    p_put.add_argument("--timeout", type=float, default=120.0)
 
     p_get = sub.add_parser("get")
     p_get.add_argument("remote")
@@ -361,11 +366,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_get.add_argument("--offset", type=int, default=0)
     p_get.add_argument("--len", type=int, dest="length")
     p_get.add_argument("--verify", action="store_true")
+    p_get.add_argument("--timeout", type=float, default=120.0)
 
     p_sync = sub.add_parser("sync")
     p_sync.add_argument("local_dir")
     p_sync.add_argument("remote_dir")
     p_sync.add_argument("--delete", action="store_true")
+    p_sync.add_argument("--timeout", type=float, default=120.0)
+    p_sync.add_argument("--batch-files", type=int, default=256)
 
     p_exec = sub.add_parser("exec")
     p_exec.add_argument("--cwd", default="")
@@ -637,32 +645,61 @@ def _dispatch(args) -> int:
         direct_cmd = True
     use_daemon = (not args.direct) and daemon_running() and (not direct_cmd)
 
-    def call_board(method: str, **kwargs):
+    def call_board(method: str, _rpc_timeout: float | None = None, _rpc_retries: int | None = None, **kwargs):
         if use_daemon:
             rpc_kw = dict(kwargs)
             if method == "write_file" and isinstance(rpc_kw.get("data"), (bytes, bytearray)):
                 rpc_kw["data_b64"] = base64.b64encode(bytes(rpc_kw.pop("data"))).decode("ascii")
             if method == "exec_cmd" and isinstance(rpc_kw.get("stdin_data"), (bytes, bytearray)):
                 rpc_kw["stdin_b64"] = base64.b64encode(bytes(rpc_kw.pop("stdin_data"))).decode("ascii")
-            r = daemon_call(
-                {
-                    "action": "board_call",
-                    "host": args.board,
-                    "port": args.port,
-                    "token": args.token,
-                    "arch": args.arch,
-                    "method": method,
-                    "kwargs": rpc_kw,
-                },
-                timeout=max(30.0, float(kwargs.get("timeout_ms", 10000)) / 1000.0 + 15.0),
+            req: dict = {
+                "action": "board_call",
+                "host": args.board,
+                "port": args.port,
+                "token": args.token,
+                "arch": args.arch,
+                "method": method,
+                "kwargs": rpc_kw,
+            }
+            if _rpc_timeout is not None:
+                req["timeout"] = float(_rpc_timeout)
+            if _rpc_retries is not None:
+                req["retries"] = int(_rpc_retries)
+            base_wait = max(
+                float(_rpc_timeout) if _rpc_timeout is not None else 30.0,
+                float(kwargs.get("timeout_ms", 10000)) / 1000.0 + 15.0,
             )
+            r = daemon_call(req, timeout=max(35.0, base_wait + 10.0))
             if not r.get("ok"):
                 if "code" in r:
                     raise SydbError(r["code"], r.get("error", "error"))
                 raise RuntimeError(r.get("error", "daemon call failed"))
             return _decode_daemon_data(method, r["data"])
-        with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
-            return getattr(cli, method)(**kwargs)
+        max_attempts = 1 + max(0, min(5, int(_rpc_retries))) if _rpc_retries is not None else 1
+        last_exc: Exception | None = None
+        budget = float(_rpc_timeout) if _rpc_timeout is not None else None
+        t_start = time.monotonic()
+        for attempt in range(max_attempts):
+            attempt_timeout = budget
+            if budget is not None:
+                rem = max(2.0, budget - (time.monotonic() - t_start))
+                if attempt + 1 < max_attempts and budget >= 10.0:
+                    attempt_timeout = min(rem, max(5.0, budget / float(max_attempts)))
+                else:
+                    attempt_timeout = rem
+            cli = BoardClient(args.board, args.port, args.token, arch=args.arch) if attempt_timeout is None else BoardClient(args.board, args.port, args.token, timeout=attempt_timeout, arch=args.arch)
+            try:
+                cli.connect()
+                return getattr(cli, method)(**kwargs)
+            except (OSError, ProtocolError) as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    continue
+                raise
+            finally:
+                cli.close()
+        assert last_exc is not None
+        raise last_exc
 
     class _ObsProxy:
         @property
@@ -792,31 +829,46 @@ def _dispatch(args) -> int:
         if args.follow:
             cur = load_follow_cursor(args.cursor, target) if args.cursor else make_follow_cursor(target)
             polls = 0
+            max_retries = max(0, min(10, int(args.retries)))
+            consec_errors = 0
+            cli = BoardClient(args.board, args.port, args.token, timeout=args.timeout, arch=args.arch)
             try:
-                with BoardClient(args.board, args.port, args.token, arch=args.arch) as cli:
-                    while True:
+                while True:
+                    try:
+                        if cli.sock is None:
+                            cli.connect()
                         step = read_follow_step(cli, target, cursor=cur, max_bytes=args.max_bytes)
-                        cur = step["cursor"]
-                        if args.cursor:
-                            save_follow_cursor(args.cursor, cur)
-                        if args.json:
-                            if step["data"] or step["rotated"] or not step["exists"] or args.max_polls == 1:
-                                out_step = {k: v for k, v in step.items() if k != "data"}
-                                sys.stdout.write(json.dumps(out_step, ensure_ascii=False) + "\n")
-                                sys.stdout.flush()
-                        else:
-                            if step["rotated"]:
-                                sys.stderr.write(f"[rotated: {step['rotation_reason']}]\n")
-                                sys.stderr.flush()
-                            if step["data"]:
-                                sys.stdout.buffer.write(step["data"])
-                                sys.stdout.buffer.flush()
-                        polls += 1
-                        if args.max_polls > 0 and polls >= args.max_polls:
-                            break
-                        time.sleep(max(0.05, args.interval))
+                        consec_errors = 0
+                    except (OSError, ProtocolError):
+                        cli.close()
+                        consec_errors += 1
+                        if consec_errors > max_retries:
+                            raise
+                        time.sleep(min(1.0, max(0.05, args.interval)))
+                        continue
+                    cur = step["cursor"]
+                    if args.cursor:
+                        save_follow_cursor(args.cursor, cur)
+                    if args.json:
+                        if step["data"] or step["rotated"] or not step["exists"] or args.max_polls == 1:
+                            out_step = {k: v for k, v in step.items() if k != "data"}
+                            sys.stdout.write(json.dumps(out_step, ensure_ascii=False) + "\n")
+                            sys.stdout.flush()
+                    else:
+                        if step["rotated"]:
+                            sys.stderr.write(f"[rotated: {step['rotation_reason']}]\n")
+                            sys.stderr.flush()
+                        if step["data"]:
+                            sys.stdout.buffer.write(step["data"])
+                            sys.stdout.buffer.flush()
+                    polls += 1
+                    if args.max_polls > 0 and polls >= args.max_polls:
+                        break
+                    time.sleep(max(0.05, args.interval))
             except KeyboardInterrupt:
                 return 0
+            finally:
+                cli.close()
             return 0
         start_line = args.start_line
         end_line = args.end_line
@@ -829,6 +881,8 @@ def _dispatch(args) -> int:
             end_line = args.head
         res = call_board(
             "read_file",
+            _rpc_timeout=args.timeout,
+            _rpc_retries=args.retries,
             path=target,
             offset=args.offset,
             length=args.length,
@@ -873,7 +927,10 @@ def _dispatch(args) -> int:
         )
         return 0
     if args.cmd == "rm":
-        _emit(call_board("rm", paths=[rpath(p) for p in args.paths], recursive=args.recursive), args.json)
+        rm_kw: dict = {"paths": [rpath(p) for p in args.paths], "recursive": args.recursive}
+        if args.timeout is not None:
+            rm_kw["timeout"] = args.timeout
+        _emit(call_board("rm", _rpc_timeout=args.timeout, **rm_kw), args.json)
         return 0
     if args.cmd == "mkdir":
         targets = [rpath(p) for p in args.paths]
@@ -994,16 +1051,16 @@ def _dispatch(args) -> int:
             if args.workspace:
                 cli.ws_create(args.workspace)
             mode = int(args.mode, 8) if args.mode else None
-            _emit(cli.put_file(args.local, target, mode, want_sha256=args.verify), args.json)
+            _emit(cli.put_file(args.local, target, mode, want_sha256=args.verify, timeout=args.timeout), args.json)
             return 0
         if args.cmd == "get":
-            _emit(cli.get_file(rpath(args.remote), args.local, args.offset, args.length, args.verify), args.json)
+            _emit(cli.get_file(rpath(args.remote), args.local, args.offset, args.length, args.verify, timeout=args.timeout), args.json)
             return 0
         if args.cmd == "sync":
             target = rpath(args.remote_dir)
             if args.workspace:
                 cli.ws_create(args.workspace)
-            _emit(cli.sync_dir(args.local_dir, target, delete=args.delete), args.json)
+            _emit(cli.sync_dir(args.local_dir, target, delete=args.delete, timeout=args.timeout, batch_files=args.batch_files), args.json)
             return 0
         if args.cmd == "gdb":
             if args.gdb_cmd in ("inspect", "bt"):
@@ -1038,7 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"sydb error {exc.code}: {exc.message}", file=sys.stderr)
         return 1
-    except (TimeoutError, OSError, RuntimeError, ValueError, ftplib.Error, ProtocolError) as exc:
+    except (TimeoutError, OSError, RuntimeError, ValueError, *ftplib.all_errors, ProtocolError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         else:

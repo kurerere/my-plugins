@@ -6,6 +6,7 @@ import socket
 import struct
 import time
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import protocol as proto
@@ -53,6 +54,67 @@ SYLIXOS_SIGNALS = {
 }
 
 _PROC_ZOMBIE_RE = re.compile(r"\bstate\s*[:=]\s*Z\b", re.IGNORECASE)
+DEFAULT_CLIENT_TIMEOUT = 30.0
+DEFAULT_SYNC_TIMEOUT = 120.0
+SYNC_CHECK_BATCH = 512
+SYNC_BUNDLE_MAX_FILES = 256
+SYNC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
+SYNC_DELETE_BATCH = 512
+
+
+def _default_client_timeout() -> float:
+    raw = os.environ.get("SYDB_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_CLIENT_TIMEOUT
+    try:
+        val = float(raw)
+        return val if val > 0 else DEFAULT_CLIENT_TIMEOUT
+    except ValueError:
+        return DEFAULT_CLIENT_TIMEOUT
+
+
+def _apply_socket_timeout(sock: socket.socket, timeout: float) -> None:
+    sock.settimeout(timeout)
+    if isinstance(sock, socket.socket) and hasattr(socket, "TCP_USER_TIMEOUT"):
+        try:
+            ms = int(max(5.0, min(float(timeout), 300.0)) * 1000.0)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, ms)
+        except OSError:
+            pass
+
+
+def _configure_client_socket(sock: socket.socket, timeout: float) -> None:
+    _apply_socket_timeout(sock, timeout)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 512 * 1024)
+        except OSError:
+            pass
+
+
+def _crc32_file(fp: Path) -> int:
+    crc = 0
+    with fp.open("rb") as f:
+        while True:
+            b = f.read(65536)
+            if not b:
+                break
+            crc = zlib.crc32(b, crc)
+    return crc & 0xFFFFFFFF
 
 
 def parse_signal(val: int | str) -> int:
@@ -118,11 +180,11 @@ def _encode_proc_argv(argv: list[str], cwd: str, env: list[str] | None, stack_si
 
 
 class BoardClient:
-    def __init__(self, host: str, port: int = DEFAULT_PORT, token: str = "", timeout: float = 30.0, arch: str = ""):
+    def __init__(self, host: str, port: int = DEFAULT_PORT, token: str = "", timeout: float | None = None, arch: str = ""):
         self.host = host
         self.port = port
         self.token = token
-        self.timeout = timeout
+        self.timeout = _default_client_timeout() if timeout is None else float(timeout)
         self.arch = arch
         self.sock: socket.socket | None = None
         self.seq = 0
@@ -133,13 +195,7 @@ class BoardClient:
 
     def _open_and_auth(self, timeout: float) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=timeout)
-        sock.settimeout(self.timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, opt, 512 * 1024)
-            except OSError:
-                pass
+        _configure_client_socket(sock, self.timeout)
         self.sock = sock
         if self.token:
             try:
@@ -147,6 +203,31 @@ class BoardClient:
             except Exception:
                 self.close()
                 raise
+
+    @contextmanager
+    def _temp_timeout(self, timeout: float | None):
+        if timeout is None:
+            yield
+            return
+        eff = max(0.5, float(timeout))
+        prev = self.timeout
+        if eff == prev:
+            yield
+            return
+        self.timeout = eff
+        sock = self.sock
+        if sock is not None:
+            _apply_socket_timeout(sock, eff)
+        try:
+            yield
+        finally:
+            self.timeout = prev
+            cur_sock = self.sock
+            if cur_sock is not None:
+                try:
+                    _apply_socket_timeout(cur_sock, prev)
+                except OSError:
+                    pass
 
     def connect(self, auto_bootstrap: bool = True) -> None:
         saved = load_board_state(self.host)
@@ -207,9 +288,9 @@ class BoardClient:
         seq = self._next_seq()
         restore = False
         if timeout is not None:
-            eff = max(self.timeout, float(timeout))
+            eff = max(0.5, float(timeout))
             if eff != self.timeout:
-                sock.settimeout(eff)
+                _apply_socket_timeout(sock, eff)
                 restore = True
         try:
             proto.send_frame(sock, op, seq, payload)
@@ -217,7 +298,7 @@ class BoardClient:
         finally:
             if restore and self.sock is sock:
                 try:
-                    sock.settimeout(self.timeout)
+                    _apply_socket_timeout(sock, self.timeout)
                 except OSError:
                     pass
         items = proto.decode_tlv(rpayload)
@@ -501,6 +582,7 @@ class BoardClient:
         end_line: int | None = None,
         tail_lines: int | None = None,
         max_bytes: int = 262144,
+        timeout: float | None = None,
     ) -> dict:
         p = bytearray(proto.tlv_str(proto.TAG_PATH, path))
         if offset is not None:
@@ -514,7 +596,7 @@ class BoardClient:
         if tail_lines is not None:
             p += proto.tlv_u32(proto.TAG_TAIL_LINES, tail_lines)
         p += proto.tlv_u32(proto.TAG_MAX_BYTES, max_bytes)
-        items = self._call(proto.OP_READ, bytes(p))
+        items = self._call(proto.OP_READ, bytes(p)) if timeout is None else self._call(proto.OP_READ, bytes(p), timeout=timeout)
         data = proto.tlv_first(items, proto.TAG_DATA) or b""
         return {
             "size": proto.tlv_get_u64(items, proto.TAG_SIZE),
@@ -609,13 +691,13 @@ class BoardClient:
             "size": proto.tlv_get_u64(items, proto.TAG_SIZE),
         }
 
-    def rm(self, paths: list[str], recursive: bool = False) -> dict:
+    def rm(self, paths: list[str], recursive: bool = False, timeout: float | None = None) -> dict:
         p = bytearray()
         if recursive:
             p += proto.tlv_u8(proto.TAG_RECURSIVE, 1)
         for path in paths:
             p += proto.tlv_str(proto.TAG_PATH, path)
-        items = self._call(proto.OP_RM, bytes(p))
+        items = self._call(proto.OP_RM, bytes(p)) if timeout is None else self._call(proto.OP_RM, bytes(p), timeout=timeout)
         return {
             "removed": proto.tlv_get_u32(items, proto.TAG_COUNT),
             "elapsed_us": proto.tlv_get_u64(items, proto.TAG_ELAPSED_US),
@@ -656,28 +738,30 @@ class BoardClient:
         mode: int | None = None,
         atomic: bool = True,
         want_sha256: bool = False,
+        timeout: float | None = None,
     ) -> dict:
         lp = Path(local_path)
         st = lp.stat()
         size = st.st_size
         if mode is None:
             mode = st.st_mode & 0o777
-        sock = self._ensure_sock()
-        seq = self._next_seq()
-        p = bytearray()
-        p += proto.tlv_str(proto.TAG_PATH, remote_path)
-        p += proto.tlv_u64(proto.TAG_SIZE, size)
-        p += proto.tlv_u32(proto.TAG_MODE, mode)
-        p += proto.tlv_u8(proto.TAG_ATOMIC, 1 if atomic else 0)
-        p += proto.tlv_u8(proto.TAG_WANT_SHA256, 1 if want_sha256 else 0)
-        proto.send_frame(sock, proto.OP_PUT_FILE, seq, bytes(p))
-        with lp.open("rb") as f:
-            while True:
-                chunk = f.read(proto.STREAM_CHUNK)
-                if not chunk:
-                    break
-                proto.send_frame(sock, proto.OP_DATA, seq, chunk)
-        items = self._recv_tlv(sock, "put failed")
+        with self._temp_timeout(timeout):
+            sock = self._ensure_sock()
+            seq = self._next_seq()
+            p = bytearray()
+            p += proto.tlv_str(proto.TAG_PATH, remote_path)
+            p += proto.tlv_u64(proto.TAG_SIZE, size)
+            p += proto.tlv_u32(proto.TAG_MODE, mode)
+            p += proto.tlv_u8(proto.TAG_ATOMIC, 1 if atomic else 0)
+            p += proto.tlv_u8(proto.TAG_WANT_SHA256, 1 if want_sha256 else 0)
+            proto.send_frame(sock, proto.OP_PUT_FILE, seq, bytes(p))
+            with lp.open("rb") as f:
+                while True:
+                    chunk = f.read(proto.STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    proto.send_frame(sock, proto.OP_DATA, seq, chunk)
+            items = self._recv_tlv(sock, "put failed")
         res = {
             "size": proto.tlv_get_u64(items, proto.TAG_SIZE),
             "crc32": f"{proto.tlv_get_u32(items, proto.TAG_CRC32):08x}",
@@ -695,30 +779,32 @@ class BoardClient:
         offset: int = 0,
         length: int | None = None,
         want_sha256: bool = False,
+        timeout: float | None = None,
     ) -> dict:
-        sock = self._ensure_sock()
-        seq = self._next_seq()
-        p = bytearray()
-        p += proto.tlv_str(proto.TAG_PATH, remote_path)
-        p += proto.tlv_u64(proto.TAG_OFFSET, offset)
-        if length is not None:
-            p += proto.tlv_u64(proto.TAG_LENGTH, length)
-        p += proto.tlv_u8(proto.TAG_WANT_SHA256, 1 if want_sha256 else 0)
-        proto.send_frame(sock, proto.OP_GET_FILE, seq, bytes(p))
+        with self._temp_timeout(timeout):
+            sock = self._ensure_sock()
+            seq = self._next_seq()
+            p = bytearray()
+            p += proto.tlv_str(proto.TAG_PATH, remote_path)
+            p += proto.tlv_u64(proto.TAG_OFFSET, offset)
+            if length is not None:
+                p += proto.tlv_u64(proto.TAG_LENGTH, length)
+            p += proto.tlv_u8(proto.TAG_WANT_SHA256, 1 if want_sha256 else 0)
+            proto.send_frame(sock, proto.OP_GET_FILE, seq, bytes(p))
 
-        mitems = self._recv_tlv(sock, "get failed")
-        expected = proto.tlv_get_u64(mitems, proto.TAG_SIZE)
-        lp = Path(local_path)
-        lp.parent.mkdir(parents=True, exist_ok=True)
-        got = 0
-        with lp.open("wb") as f:
-            while got < expected:
-                dop, dflags, _, dpayload = proto.recv_frame(sock)
-                if dflags & proto.FLAG_ERROR or dop != proto.OP_DATA:
-                    raise proto.SydbError(-1, "unexpected stream frame during get")
-                f.write(dpayload)
-                got += len(dpayload)
-        titems = self._recv_tlv(sock, "get tail failed")
+            mitems = self._recv_tlv(sock, "get failed")
+            expected = proto.tlv_get_u64(mitems, proto.TAG_SIZE)
+            lp = Path(local_path)
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            got = 0
+            with lp.open("wb") as f:
+                while got < expected:
+                    dop, dflags, _, dpayload = proto.recv_frame(sock)
+                    if dflags & proto.FLAG_ERROR or dop != proto.OP_DATA:
+                        raise proto.SydbError(-1, "unexpected stream frame during get")
+                    f.write(dpayload)
+                    got += len(dpayload)
+            titems = self._recv_tlv(sock, "get tail failed")
         res = {
             "size": proto.tlv_get_u64(titems, proto.TAG_SIZE),
             "crc32": f"{proto.tlv_get_u32(titems, proto.TAG_CRC32):08x}",
@@ -728,79 +814,51 @@ class BoardClient:
             res["sha256"] = sha.hex()
         return res
 
-    def sync_dir(self, local_dir: str | Path, remote_dir: str, delete: bool = False) -> dict:
-        root = Path(local_dir)
-        if not root.is_dir():
-            raise NotADirectoryError(str(root))
-        files: list[tuple[str, Path, int, int, int]] = []
-        for cur, dirs, names in os.walk(root):
-            dirs.sort()
-            names.sort()
-            for name in names:
-                fp = Path(cur) / name
-                if not fp.is_file():
-                    continue
-                rel = fp.relative_to(root).as_posix()
-                st = fp.stat()
-                crc = 0
-                with fp.open("rb") as f:
-                    while True:
-                        b = f.read(65536)
-                        if not b:
-                            break
-                        crc = zlib.crc32(b, crc)
-                files.append((rel, fp, st.st_size, crc & 0xFFFFFFFF, st.st_mode & 0o777))
-
-        deleted = 0
-        if delete:
-            local_rels = {rel for rel, _, _, _, _ in files}
-            base = remote_dir.rstrip("/")
-            extra: list[str] = []
+    def _collect_remote_files(self, remote_dir: str) -> list[str]:
+        base = remote_dir.rstrip("/")
+        listed = self.list_dir(remote_dir, max_depth=32)
+        if not listed.get("truncated"):
+            return [
+                ent.get("path", "")
+                for ent in listed.get("entries", [])
+                if not ent.get("is_dir") and ent.get("path")
+            ]
+        rels: list[str] = []
+        queue: list[str] = [""]
+        while queue:
+            cur_rel = queue.pop(0)
+            cur_path = f"{base}/{cur_rel}" if cur_rel else (base or "/")
             try:
-                listed = self.list_dir(remote_dir, max_depth=32)
-                for ent in listed.get("entries", []):
-                    if ent.get("is_dir"):
-                        continue
-                    rel = ent.get("path", "")
-                    if rel and rel not in local_rels:
-                        extra.append(f"{base}/{rel}")
+                sub = self.list_dir(cur_path, max_depth=1)
             except proto.SydbError:
-                extra = []
-            if extra:
-                self.rm(extra, recursive=False)
-                deleted = len(extra)
+                continue
+            for ent in sub.get("entries", []):
+                name = ent.get("path", "")
+                if not name:
+                    continue
+                full_rel = f"{cur_rel}/{name}" if cur_rel else name
+                if ent.get("is_dir"):
+                    queue.append(full_rel)
+                else:
+                    rels.append(full_rel)
+        return rels
 
-        check_p = bytearray(proto.tlv_str(proto.TAG_PATH, remote_dir))
-        for rel, _, size, crc, _ in files:
-            entry = struct.pack(">QI", size, crc) + rel.encode("utf-8")
-            check_p += proto.tlv_raw(proto.TAG_ENTRY, entry)
-        citems = self._call(proto.OP_SYNC_CHECK, bytes(check_p))
-        need_indices = [struct.unpack(">I", v)[0] for v in proto.tlv_all(citems, proto.TAG_INDEX)]
-
-        if not need_indices:
-            return {"total": len(files), "uploaded": 0, "skipped": len(files), "deleted": deleted, "elapsed_us": 0}
-
-        stream_size = 0
-        to_send = []
-        for idx in need_indices:
-            rel, fp, size, _, mode = files[idx]
-            rb = rel.encode("utf-8")
-            stream_size += 12 + len(rb) + size
-            to_send.append((rb, fp, size, mode))
-
+    def _send_bundle_batch(self, remote_dir: str, batch: list[tuple[bytes, Path, int, int]]) -> tuple[int, int, int]:
+        stream_size = sum(12 + len(rb) + size for rb, _, size, _ in batch)
         sock = self._ensure_sock()
         seq = self._next_seq()
         hp = proto.tlv_str(proto.TAG_PATH, remote_dir) + proto.tlv_u64(proto.TAG_SIZE, stream_size)
         proto.send_frame(sock, proto.OP_PUT_BUNDLE, seq, hp)
 
         buf = bytearray()
+
         def flush_chunk(force: bool = False):
             while len(buf) >= proto.STREAM_CHUNK or (force and len(buf) > 0):
                 n = min(len(buf), proto.STREAM_CHUNK)
                 proto.send_frame(sock, proto.OP_DATA, seq, bytes(buf[:n]))
                 del buf[:n]
 
-        for rb, fp, size, mode in to_send:
+        for rb, fp, size, mode in batch:
             buf += struct.pack(">III", mode, len(rb), size)
             buf += rb
             flush_chunk(False)
@@ -814,14 +872,127 @@ class BoardClient:
         flush_chunk(True)
 
         items = self._recv_tlv(sock, "bundle failed")
-        uploaded = proto.tlv_get_u32(items, proto.TAG_COUNT)
+        return (
+            proto.tlv_get_u32(items, proto.TAG_COUNT),
+            stream_size,
+            proto.tlv_get_u64(items, proto.TAG_ELAPSED_US),
+        )
+
+    def sync_dir(
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        delete: bool = False,
+        timeout: float | None = None,
+        batch_files: int = SYNC_BUNDLE_MAX_FILES,
+        batch_bytes: int = SYNC_BUNDLE_MAX_BYTES,
+    ) -> dict:
+        root = Path(local_dir)
+        if not root.is_dir():
+            raise NotADirectoryError(str(root))
+        files: list[tuple[str, Path, int, int]] = []
+        for cur, dirs, names in os.walk(root):
+            dirs.sort()
+            names.sort()
+            for name in names:
+                fp = Path(cur) / name
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(root).as_posix()
+                st = fp.stat()
+                files.append((rel, fp, st.st_size, st.st_mode & 0o777))
+
+        eff_timeout = float(timeout) if timeout is not None else max(self.timeout, DEFAULT_SYNC_TIMEOUT)
+        max_files = max(1, int(batch_files))
+        max_bytes = max(1, int(batch_bytes))
+
+        with self._temp_timeout(eff_timeout):
+            remote_missing = False
+            try:
+                rstat = self.stat([remote_dir])
+                if len(rstat) == 1 and rstat[0].get("exists") is False:
+                    remote_missing = True
+            except proto.SydbError:
+                remote_missing = False
+
+            deleted = 0
+            if delete and not remote_missing:
+                local_rels = {rel for rel, _, _, _ in files}
+                base = remote_dir.rstrip("/")
+                extra: list[str] = []
+                try:
+                    for rel in self._collect_remote_files(remote_dir):
+                        if rel not in local_rels:
+                            extra.append(f"{base}/{rel}")
+                except proto.SydbError:
+                    extra = []
+                for start in range(0, len(extra), SYNC_DELETE_BATCH):
+                    chunk = extra[start:start + SYNC_DELETE_BATCH]
+                    self.rm(chunk, recursive=False)
+                    deleted += len(chunk)
+
+            if remote_missing:
+                need_indices = list(range(len(files)))
+            else:
+                need_indices = []
+                for start in range(0, len(files), SYNC_CHECK_BATCH):
+                    chunk = files[start:start + SYNC_CHECK_BATCH]
+                    check_p = bytearray(proto.tlv_str(proto.TAG_PATH, remote_dir))
+                    for rel, fp, size, _ in chunk:
+                        crc = _crc32_file(fp)
+                        entry = struct.pack(">QI", size, crc) + rel.encode("utf-8")
+                        check_p += proto.tlv_raw(proto.TAG_ENTRY, entry)
+                    citems = self._call(proto.OP_SYNC_CHECK, bytes(check_p))
+                    for v in proto.tlv_all(citems, proto.TAG_INDEX):
+                        need_indices.append(start + struct.unpack(">I", v)[0])
+
+            if not need_indices:
+                return {"total": len(files), "uploaded": 0, "skipped": len(files), "deleted": deleted, "elapsed_us": 0}
+
+            base = remote_dir.rstrip("/")
+            uploaded = 0
+            total_bytes = 0
+            total_elapsed_us = 0
+            batches = 0
+            cur_batch: list[tuple[bytes, Path, int, int]] = []
+            cur_bytes = 0
+
+            for idx in need_indices:
+                rel, fp, size, mode = files[idx]
+                if size > 0xFFFFFFFF:
+                    rput = self.put_file(fp, f"{base}/{rel}", mode=mode)
+                    uploaded += 1
+                    total_bytes += int(rput.get("size", size))
+                    total_elapsed_us += int(rput.get("elapsed_us", 0))
+                    continue
+                rb = rel.encode("utf-8")
+                rec_bytes = 12 + len(rb) + size
+                if cur_batch and (len(cur_batch) >= max_files or (cur_bytes + rec_bytes) > max_bytes):
+                    cnt, bbytes, belapsed = self._send_bundle_batch(remote_dir, cur_batch)
+                    uploaded += cnt
+                    total_bytes += bbytes
+                    total_elapsed_us += belapsed
+                    batches += 1
+                    cur_batch = []
+                    cur_bytes = 0
+                cur_batch.append((rb, fp, size, mode))
+                cur_bytes += rec_bytes
+
+            if cur_batch:
+                cnt, bbytes, belapsed = self._send_bundle_batch(remote_dir, cur_batch)
+                uploaded += cnt
+                total_bytes += bbytes
+                total_elapsed_us += belapsed
+                batches += 1
+
         return {
             "total": len(files),
             "uploaded": uploaded,
             "skipped": len(files) - len(need_indices),
             "deleted": deleted,
-            "bytes": stream_size,
-            "elapsed_us": proto.tlv_get_u64(items, proto.TAG_ELAPSED_US),
+            "bytes": total_bytes,
+            "batches": batches,
+            "elapsed_us": total_elapsed_us,
         }
 
     def _add_filter(self, p: bytearray, grep: str, ignore_case: bool, head: int, tail: int, max_bytes: int):

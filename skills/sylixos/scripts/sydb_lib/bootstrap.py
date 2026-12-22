@@ -771,7 +771,7 @@ def reboot_and_wait(
                 "bootstrapped": bool(res.get("bootstrapped")),
                 "saw_disconnect": saw_disconnect,
             }
-        except (OSError, ValueError, RuntimeError, ftplib.all_errors) as exc:
+        except (OSError, ValueError, RuntimeError, *ftplib.all_errors) as exc:
             last_err = exc
             time.sleep(0.5)
 

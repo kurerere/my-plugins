@@ -237,12 +237,15 @@ def _handle_rpc(state: _State, req: dict) -> dict:
     if action == "serial_send":
         target = req["target"]
         hub = _get_or_attach_serial(state, target)
-        out = hub.send(
-            req.get("cmd", ""),
-            req.get("wait", "#"),
-            float(req.get("timeout", 3.0)),
-            clean=bool(req.get("clean", True)),
-        )
+        try:
+            out = hub.send(
+                req.get("cmd", ""),
+                req.get("wait", "#"),
+                float(req.get("timeout", 3.0)),
+                clean=bool(req.get("clean", True)),
+            )
+        except TimeoutError as exc:
+            return {"ok": False, "timed_out": True, "error": str(exc)}
         return {"ok": True, "data": out}
 
     if action == "serial_status":

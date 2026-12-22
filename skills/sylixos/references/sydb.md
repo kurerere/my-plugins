@@ -32,7 +32,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 ### 观测与取证
 - `ps [--pid N] [--grep STR]`：批量读取 `/proc/<pid>/*`（优先 `OP_READ_MANY`），自动过滤 `/proc/self` 并脱敏 `cmdline` 中的 `--token`。列表模式省略 `fd_count`/`module_count`，仅 `--pid` 详情模式返回。
 - `lsof <substr>`：按子串检索各进程 `filedesc` 与 `modules`，自动脱敏 `cmdline` 中的 `--token`。
-- `net [--listen] [--port N]`：结构化解析 `netstat -a`（兼容 `--TCP--:` 空/`*` `KA` 列与 `--UDP--:` `LOCAL6`）。
+- `net [--listen] [--port N]`：结构化解析 `netstat -a`（兼容 `--TCP--:` 空/`*` `KA` 列与 `--UDP--:` `LOCAL6`）。注意：SylixOS `netstat -a` 及 `sydb net --listen` 在容器内核下会漏显 `ecsd-cri` 等 IPv6/双栈已监听的 TCP 端口（如 `0.0.0.0:1113`），排查 gRPC 监听应通过端口直连或 CRI `Version` 请求确认，不要仅依赖 `sydb net --listen`。
 - `snapshot --out <dir> [--pid N ...] [--log /path ...] [--with-kprobe]`：直连导出 `manifest.json`（含各子项 `ok`/`error`/字节上限）、`ps.json`、`net.json`、可选进程详情与日志 tail；自动脱敏 token/password 等敏感键与 cmdline 中的 `--token` 值。
 
 ### 传输与同步
@@ -55,7 +55,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 ### 串口代理
 无需 `--board`，`hostd` 运行时直接调用 `send`/`tail` 会自动 attach（也可传 `--direct` 绕过 `hostd` 临时直连）。
 - `serial attach <host:port>`：在 `hostd` 中建立常驻 Telnet 串口监听与 256 KiB 环形缓冲，断线自动重连并重置 IAC 状态机。
-- `serial send <host:port> [text] [--wait "#"] [--timeout 3.0] [--raw]`：默认将 `\r\n` / `\r` 规范化为 `\n`。
+- `serial send <host:port> [text] [--wait "#"] [--timeout 3.0] [--raw]`：默认将 `\r\n` / `\r` 规范化为 `\n`。`--timeout > 0` 时若超时前收到 `0` 有效字节（含仅收到 ser2net Telnet IAC 协商），报错超时并返回非零退出码；仅需盲发不等待时传 `--timeout 0`。
 - `serial tail <host:port> [--lines 50] [--raw]`
 - `serial status [host:port]`、`serial detach <host:port>`
 
@@ -72,7 +72,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `kprobe load [--ko PATH]`：幂等检查 `ping()["caps"] & 1`，未加载时上传匹配的 `board_probe-{arm64,x86_64}.ko` 并 `insmod` 到 `/tmp/.sydb/board_probe.ko`（静态 `.bss` 缓冲，零堆分配）。
 - `kprobe unload [--module board_probe.ko]`：幂等卸载并复检 `/dev/board_probe` 已注销；用毕务必卸载（`shutdown` 默认也会自动卸载）。
 - `kprobe summary`：内核版本、CPU 核数、线程数、uptime/tick 频率、内核/系统堆与 VMM 统计（合并 `kersys` 堆配置下 `sheap.total` 为 `0` 属正常）。
-- `kprobe threads [--pid N] [--blocked] [--no-stack] [--top N]`：遍历线程 TCB、CPU ticks/占用与栈水位。
+- `kprobe threads [--pid N] [--blocked] [--no-stack] [--top N]`：遍历线程 TCB、CPU ticks/占用与栈水位。`stack_size`、`stack_used`、`stack_free` 单位均为字节；其中 `stack_used`/`stack_free` 由内核 `API_ThreadStackCheck` 扫描栈空闲填充标记得出，反映线程创建以来的历史栈使用高水位与剩余空间（无独立实时栈深字段；未开启 `LW_OPTION_THREAD_STK_CHK`、无权访问容器栈或传 `--no-stack` 时为 `0`）。
 - `kprobe diff [--interval 3.0] [--top 20]`：直连连采两次 `summary`+`threads`+`log`，按板端 `uptime_ticks/tick_freq` 归一化计算增量，标记计数回退与日志丢包。
 - `kprobe sym (--name SYM | --addr HEX)`：正向查符号地址或反向定位最近符号与偏移。
 - `kprobe cpus`：返回各核 `is_up`、`is_idle`、`bogomips`。

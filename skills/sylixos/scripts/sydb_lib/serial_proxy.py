@@ -90,6 +90,7 @@ class SerialHub:
         self._buf_mu = threading.Lock()
         self._buf = bytearray()
         self._total_bytes = 0
+        self._raw_bytes = 0
         self._filter = TelnetFilter(self._raw_send)
         self._connected = False
         self._last_error = ""
@@ -165,8 +166,9 @@ class SerialHub:
                 self._close_sock()
                 continue
             clean = self._filter.feed(data)
-            if clean:
-                with self._buf_mu:
+            with self._buf_mu:
+                self._raw_bytes += len(data)
+                if clean:
                     self._buf.extend(clean)
                     self._total_bytes += len(clean)
                     if len(self._buf) > self.ring_size:
@@ -178,12 +180,14 @@ class SerialHub:
         with self._buf_mu:
             buffered = len(self._buf)
             total = self._total_bytes
+            raw_total = self._raw_bytes
         return {
             "host": self.host,
             "port": self.port,
             "connected": self._connected,
             "buffered_bytes": buffered,
             "total_bytes": total,
+            "raw_bytes": raw_total,
             "reconnects": self._reconnects,
             "last_error": self._last_error,
         }
@@ -205,27 +209,47 @@ class SerialHub:
         with self._write_mu:
             with self._buf_mu:
                 start_total = self._total_bytes
+                start_raw = self._raw_bytes
             s = self._sock
             if s is None or not self._connected:
                 raise RuntimeError("serial not connected")
             payload = (command + "\r\n").encode("utf-8")
             s.sendall(payload)
 
-            def _read_recent() -> str:
+            def _snapshot() -> tuple[str, int, int, int, int, bool, str]:
                 with self._buf_mu:
-                    delta = self._total_bytes - start_total
-                    if delta > 0:
-                        take = min(delta, len(self._buf))
-                        return bytes(self._buf[-take:]).decode("utf-8", errors="replace") if take > 0 else ""
-                    return ""
+                    clean_delta = self._total_bytes - start_total
+                    raw_delta = self._raw_bytes - start_raw
+                    raw_total = self._raw_bytes
+                    total_bytes = self._total_bytes
+                    if clean_delta > 0:
+                        take = min(clean_delta, len(self._buf))
+                        recent = bytes(self._buf[-take:]).decode("utf-8", errors="replace") if take > 0 else ""
+                    else:
+                        recent = ""
+                return recent, clean_delta, raw_delta, raw_total, total_bytes, self._connected, self._last_error
 
             def _format(text: str) -> str:
                 return _normalize_text(text) if clean else text
 
+            if timeout <= 0:
+                return _format(_snapshot()[0])
+
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                recent = _read_recent()
-                if wait_for and wait_for in recent:
+                recent, clean_delta, _, _, _, _, _ = _snapshot()
+                if wait_for and clean_delta > 0 and wait_for in recent:
                     return _format(recent)
                 time.sleep(0.05)
-            return _format(_read_recent())
+
+            recent, clean_delta, raw_delta, raw_total, total_bytes, connected, last_err = _snapshot()
+            if clean_delta > 0:
+                return _format(recent)
+            iac_only = (raw_delta > 0) or (raw_total > 0 and total_bytes == 0)
+            if iac_only:
+                msg = f"serial send timed out after {timeout:.1f}s: no payload bytes received (only telnet IAC negotiation, raw_bytes={raw_total})"
+            else:
+                msg = f"serial send timed out after {timeout:.1f}s: no response bytes received"
+            if not connected and last_err:
+                msg = f"{msg} (disconnected: {last_err})"
+            raise TimeoutError(msg)

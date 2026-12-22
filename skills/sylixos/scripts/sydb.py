@@ -482,17 +482,21 @@ def _dispatch(args) -> int:
             return 0
         if args.ser_cmd == "send":
             if not args.direct and daemon_running():
-                r = daemon_call({
-                    "action": "serial_send",
-                    "target": args.target,
-                    "cmd": args.text,
-                    "wait": args.wait,
-                    "timeout": args.timeout,
-                    "clean": not args.raw,
-                })
+                r = daemon_call(
+                    {
+                        "action": "serial_send",
+                        "target": args.target,
+                        "cmd": args.text,
+                        "wait": args.wait,
+                        "timeout": args.timeout,
+                        "clean": not args.raw,
+                    },
+                    timeout=max(10.0, float(args.timeout) + 5.0),
+                )
                 if not r.get("ok"):
-                    _emit(r, args.json)
-                    return 1
+                    if r.get("timed_out"):
+                        raise TimeoutError(r.get("error", "serial send timed out"))
+                    raise RuntimeError(r.get("error", "serial send failed"))
                 _emit(r if args.json else r["data"], args.json)
                 return 0
             with _direct_serial(args.target) as hub:

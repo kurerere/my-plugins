@@ -10,7 +10,7 @@ SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sylixos"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
 from sydb_lib import bootstrap, protocol as proto
-from sydb_lib.serial_proxy import TelnetFilter
+from sydb_lib.serial_proxy import SerialHub, TelnetFilter
 
 
 class TestSydbSkill(unittest.TestCase):
@@ -49,6 +49,54 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(flt.feed(bytes([255, 251])), b"")
         flt.reset()
         self.assertEqual(flt.feed(b"ok"), b"ok")
+
+    def test_serial_hub_iac_only_timeout(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+        conns = []
+
+        def serve():
+            srv.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conns.append(c)
+                c.settimeout(0.1)
+                c.sendall(bytes([255, 251, 1, 255, 251, 3]))
+                while not stop.is_set():
+                    try:
+                        if not c.recv(128):
+                            break
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        hub = SerialHub("127.0.0.1", port, reconnect_delay=0.1)
+        try:
+            hub.start(timeout=2.0)
+            with self.assertRaisesRegex(TimeoutError, "only telnet IAC negotiation"):
+                hub.send("ps", wait_for="#", timeout=0.15)
+        finally:
+            hub.stop()
+            stop.set()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            srv.close()
+            t.join(timeout=2.0)
 
     def test_cli_help(self):
         r = subprocess.run(

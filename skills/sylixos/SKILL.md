@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。负责板端命令执行、日志/内核探针与调试排障（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、串口与远程 GDB、AcoHub 与离线手册检索、C/C++ API 移植与平台差异、旧 RealEvo-Stream 工程兼容（rl-*）、FAT32 启动盘排查与 Armory 软件包检索和远端安装。不覆盖新建 SylixOS 工程（sycc create）、应用/库/.ko 交叉构建（sycc build --platform ...）、构建产物部署上传（sycc deploy --device ...）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、.rlproject 迁移及基于 .sycc/ 的 Armory 打包发布（优先使用独立的 sycc 技能）。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。负责板端命令执行、.ko 模块加载（modulereg）、日志/内核探针与调试排障（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、串口与远程 GDB、AcoHub 与离线手册检索、C/C++ API 移植与平台差异、旧 RealEvo-Stream 工程兼容（rl-*）、FAT32 启动盘排查与 Armory 软件包检索和远端安装。不覆盖新建 SylixOS 工程（sycc create）、应用/库/.ko 交叉构建（sycc build --platform ...）、构建产物原生 FTP 部署上传（sycc deploy --device ...）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、.rlproject 迁移及基于 .sycc/ 的 Armory 打包发布（优先使用独立的 sycc 技能，两者零互相依赖）。
 ---
 
 # SylixOS
@@ -24,7 +24,7 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 - 操作限于已授权范围。不自行部署、发布、安装 SDK、扫网换板或修改全局配置。
 - 远端超时代表结果未知。先只读检查目标状态再决定是否重试。
 - 区分构建通过、传输完成、目标运行与回归覆盖，如实说明实测范围与未验证项。
-- 新建 SylixOS 工程（`sycc create`）、应用/库/`.ko` 交叉构建（`sycc build --platform ...`）、构建产物部署上传（`sycc deploy --device ...`）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、`.rlproject` 迁移与 `.sycc/` Armory 打包发布优先使用独立的 `sycc` 技能；本技能负责板端命令执行、调试/日志/探针/串口/GDB、AcoHub/手册、API 移植与旧 `rl-*` 兼容。
+- 新建 SylixOS 工程（`sycc create`）、应用/库/`.ko` 交叉构建（`sycc build --platform ...`）、构建产物原生 FTP 部署上传（`sycc deploy --device ...`）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、`.rlproject` 迁移与 `.sycc/` Armory 打包发布优先使用独立的 `sycc` 技能（与 `sydb` 零互相依赖）；本技能负责板端命令执行、`.ko` 模块加载（`modulereg`）、调试/日志/探针/串口/GDB、AcoHub/手册、API 移植与旧 `rl-*` 兼容。
 
 ## 路径约定
 

@@ -53,7 +53,7 @@
 - **核心架构 ABI 底线**：
   - ARM64 用户态强制 `-mstrict-align -ffixed-x18 -fno-omit-frame-pointer`；内核态 `.ko` 切 `-mgeneral-regs-only -mcmodel=large`。
   - x86-64 用户态强制 `-m64 -mhard-float -mlong-double-64 -mno-red-zone`；内核态 `.ko` 切 `-msoft-float -mno-sse* -mcmodel=large`。
-- **Base 构建与板端部署避坑**：不要手工直接编源 Base（易触发 `gcc.mk` `./null` 残留、`makesymbol.sh` 宿主 `nm` / `$objsfile` 拼写错与 `libstdc++.so` 自引用空壳），统一通过 `sycc base build` 隔离构建；向板卡同步运行态文件时通过 `sycc deploy`（或 `sycc base deploy-list` + `sydb`）消费 `deploy/<PLAT>/<Profile>/`，切勿把 `.a`/`.h`/`symbol.*` 或历史遗留 `libstdcpp.so` 上传至板卡。
+- **Base 构建与板端部署避坑**：不要手工直接编源 Base（易触发 `gcc.mk` `./null` 残留、`makesymbol.sh` 宿主 `nm` / `$objsfile` 拼写错与 `libstdc++.so` 自引用空壳），统一通过 `sycc base build` 隔离构建；向板卡同步运行态文件时通过 `sycc deploy`（或 `sycc base deploy-list` 导出清单做外部分发）消费 `deploy/<PLAT>/<Profile>/`，切勿把 `.a`/`.h`/`symbol.*` 或历史遗留 `libstdcpp.so` 上传至板卡。
 - **可选 `.ko` 符号**：`verify` 默认不纳入 `xsiipc.ko` 等可选模块符号，避免在未加载该模块的板卡上运行期报 `[ld] can not find symbol`；确认目标板已加载时，通过 `--allow-ko` 或 `.sycc/config.toml` `build.allow_ko` 显式放行。
 - **CMake 4.x 与系统补丁残留**：`sycc` 通过 `SyccSylixOS` 与 `CMAKE_USER_MAKE_RULES_OVERRIDE` 免疫 `/usr/share/cmake-*/Modules/Platform/SylixOS*.cmake` 残留的 `CMP0017` 劫持；旧工程在 CMake 4.x 下传 `--policy-min 3.5`（或在 `[build.cmake].policy_version_minimum` 配置）；手工直接调用 `cmake` 仍可能受系统补丁干扰，优先使用 `sycc build` / `sycc cmake`。
 - **Armory 规范**：`.sycc/ARMORY_README.md` 仅面向板端使用者，不写入项目内部构建步骤；正式版本采用 SemVer（上游移植推荐 `<上游核心版本>-sylixos.<N>`），默认拒绝 `+build-meta`，仅临时调试时显式传 `--allow-build-meta`。

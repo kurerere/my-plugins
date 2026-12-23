@@ -1,13 +1,13 @@
 ---
 name: sycc
-description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接入、多架构构建、产物部署、环境体检、Base/klib/BSP 隔离构建、离线 ELF/ABI 校验、静态分析导出、.rlproject 迁移与 Armory 打包发布。触发场景：新建 SylixOS 工程（sycc create）、已有目录接入或迁移（sycc init/migrate）、配置 .sycc/config.toml（kind = app|lib|ko|mixed|base|klib|bsp）、多架构交叉构建（sycc build --platform ... / --all-targets）、管理开发板与上传部署构建产物（sycc device、sycc deploy --device ...，.ko 可 --load）、环境体检（sycc doctor）、Base/klib/BSP 隔离构建与部署视图（sycc base build/register/unpack/inspect/diff/deploy-list、sycc klib build、sycc bsp build/verify）、管理多 Profile 与 global/scoped 只读依赖（sycc dep fetch）、离线校验（sycc verify，含 --base-self-check）、导出 compile-db/--clang-args，或 Armory 打包发布（sycc package/publish）。不负责板端运行命令、日志与内核探针、串口与 GDB（sydb/Telnet/GDB）、AcoHub/离线手册、API 移植差异、旧 rl-* 工作区或远端 armory search/install（归 sylixos 技能）。
+description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接入、多架构构建、原生 FTP 产物部署、环境体检、Base/klib/BSP 隔离构建、离线 ELF/ABI 校验、静态分析导出、.rlproject 迁移与 Armory 打包发布。触发场景：新建 SylixOS 工程（sycc create）、已有目录接入或迁移（sycc init/migrate）、配置 .sycc/config.toml（kind = app|lib|ko|mixed|base|klib|bsp）、多架构交叉构建（sycc build --platform ... / --all-targets）、管理开发板与上传部署构建产物（sycc device、sycc deploy --device ...）、环境体检（sycc doctor）、Base/klib/BSP 隔离构建与部署视图（sycc base build/register/unpack/inspect/diff/deploy-list、sycc klib build、sycc bsp build/verify）、管理多 Profile 与 global/scoped 只读依赖（sycc dep fetch）、离线校验（sycc verify，含 --base-self-check）、导出 compile-db/--clang-args，或 Armory 打包发布（sycc package/publish）。不负责板端运行命令、.ko 模块加载（modulereg）、日志与内核探针、串口与 GDB（归 sylixos 技能）、AcoHub/离线手册、API 移植差异、旧 rl-* 工作区或远端 armory search/install（归 sylixos 技能）。
 ---
 
 # sycc
 
 `sycc` 是 SylixOS 应用、共享库、内核模块及 Base / klib / BSP 的纯 Rust 交叉构建、离线校验、板端产物部署与 Armory 打包 CLI（默认 `~/.local/bin/sycc`，零 `.realevo/` 耦合，不改动系统 CMake 目录）。
 
-**职责边界**：工程创建、交叉构建、离线校验、Armory 打包发布、产物上传部署（`sycc deploy`，底层对 ARM64/X86_64 自动复用 `sydb` 做 SHA-256 校验传输，其余架构回退内置 FTP）与 `.ko` 加载（`--load`）归 `sycc`；板端运行命令、日志/内核探针、串口、GDB 与系统排障归 `sylixos` 技能（`sydb`）。
+**职责边界**：`sycc` 与 `sydb` 零互相依赖。工程创建、交叉构建、离线校验、Armory 打包发布及产物上传部署（`sycc deploy`，全架构统一使用内置原生被动模式 FTP，支持顶层目录预检、同目录临时文件原子替换、权限同步、`--verify size|sha256|none` 校验与 `SITE SYNC` 落盘）归 `sycc`；板端运行命令、`.ko` 模块加载（`modulereg`）、日志/内核探针、串口、GDB 与系统排障归 `sylixos` 技能（`sydb` / Telnet）。
 
 ## 常见任务 → 直接命令
 
@@ -16,7 +16,7 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 | 新建项目 | `sycc create <name> [--lang c\|cpp] [--kind app\|lib\|ko]` |
 | 已有目录接入 / 旧工程迁移 | `sycc init`（自动检测并迁移 `.rlproject` / `.armoryrc.json`，`--no-migrate` 跳过，`--remove-legacy` 清理旧文件；亦可单独运行 `sycc migrate`） |
 | 日常构建 | `sycc build --platform arm64` / `sycc build --all-targets`（构建全部 `targets.supported`）；加 `--deploy [<alias\|ip>]` 构建后直接部署本次产物 |
-| 上传部署到板卡 | `sycc device list`；`sycc deploy --device <alias\|ip> [--dest /tmp/...]`（`.ko` 加 `--load` 同时执行 `modulereg`） |
+| 上传部署到板卡 | `sycc device list`；`sycc deploy --device <alias\|ip> [--dest /tmp/...] [--verify size\|sha256\|none]`（`.ko` 加载 `modulereg` 交由 `sylixos` 技能执行） |
 | 离线 ELF/ABI 校验 | `sycc verify <elf> --platform arm64` |
 | Armory 打包与发布 | `sycc package` / `sycc publish [--dry-run]` |
 | Base / klib / BSP 构建与部署清单 | `sycc base build`、`sycc base deploy-list <base> --platform arm64 --json`、`sycc klib build`、`sycc bsp build` / `sycc bsp verify` |

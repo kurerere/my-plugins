@@ -2,7 +2,7 @@
 
 ## 本机配置
 
-本机配置 `~/.config/sycc/config.toml` 集中管理 `default_base`、`default_device`、`compiler_root`、`extra_compiler_roots`、`cache_dir`、`ccache`、`ccache_bin`、`armory_bin`、`sydb_bin`、`[bases]` 别名、`[devices.<name>]` 开发板连接参数与 `[dep_prefixes.<alias>]` 架构路径映射，避免在代码仓写死宿主机路径（`sycc base register` 与 `sycc device add/rm` 可原子写入，不生成 `.bak`）：
+本机配置 `~/.config/sycc/config.toml` 集中管理 `default_base`、`default_device`、`compiler_root`、`extra_compiler_roots`、`cache_dir`、`ccache`、`ccache_bin`、`armory_bin`、`[bases]` 别名、`[devices.<name>]` 开发板 FTP 连接参数与 `[dep_prefixes.<alias>]` 架构路径映射，避免在代码仓写死宿主机路径（`sycc base register` 与 `sycc device add/rm` 可原子写入，不生成 `.bak`；旧配置文件中的历史 `transport`/`sydb_*` 键会被静默忽略并在下次写回时自动清理）：
 
 ```toml
 default_base = "lts365"
@@ -17,7 +17,6 @@ ecs390 = "/path/to/base-ecs390"
 [devices.pi5]
 host = "10.12.8.189"
 platform = "ARM64_GENERIC"
-transport = "auto"
 
 [dep_prefixes.vsoa]
 ARM64_GENERIC = "/path/to/vsoa-arm64"
@@ -217,7 +216,7 @@ sycc doctor [--json]
 sycc targets [--all] [--json]
 ```
 
-- `doctor` 检查 13 套交叉工具链、`cc1` 物理实路径 `/compiler/` 规则、`lcsproxy` SysV SHM `0x348651fe` 与 `/etc/lcsproxy/lcsproxy.conf`（`lcs_type=server` 且检测到 `senseshield`/`virboxlcc` 时记 `INFO` 提示可安全卸载）、一等架构零落盘 `cc1` 探针（`-x c -c - -o /dev/null`）、`armory`（探测 `--json`/`--no-input`/`--dry-run` 能力）、`ccache`、CMake 版本与系统目录 `SylixOS*.cmake` 补丁残留、`dtc`、`strace`、`sydb` 以及本机 `[bases]` 和当前工程 `.sycc/config.toml`。
+- `doctor` 检查 13 套交叉工具链、`cc1` 物理实路径 `/compiler/` 规则、`lcsproxy` SysV SHM `0x348651fe` 与 `/etc/lcsproxy/lcsproxy.conf`（`lcs_type=server` 且检测到 `senseshield`/`virboxlcc` 时记 `INFO` 提示可安全卸载）、一等架构零落盘 `cc1` 探针（`-x c -c - -o /dev/null`）、`armory`（探测 `--json`/`--no-input`/`--dry-run` 能力）、`ccache`、CMake 版本与系统目录 `SylixOS*.cmake` 补丁残留、`dtc`、`strace` 以及本机 `[bases]` 和当前工程 `.sycc/config.toml`。
 - `targets` 默认列出各架构代表平台（`ARM64_GENERIC` 与 `X86_64` 为一等平台），`--all` 展开全部 64 条标准平台及 Armory 架构名映射。
 
 ### Base 隔离构建、管理与部署清单
@@ -252,8 +251,8 @@ sycc base deploy-list <base> [--platform <plat>|--arch <arch>] [--profile <name>
   2. **内置标准表 + 源 Base `.reproject` `<UploadPath>`**（`builtin` / `reproject`）：内置覆盖 `libvpmpdm.so`/`libstdc++.so`/`libcextern.so`、`*.ko`、内置命令、ECS 与 7 个中间件的标准板端路径；若源 Base 根目录或组件目录的 `.reproject` `<UploadPath>` 给出不同路径或补充映射，采用 `.reproject`；
   3. **自动兜底与 `unmapped` 告警**（`fallback` / `unmapped`）：未命中前两级时，`*.ko -> /lib/modules/<name>`、`*.so`/`*.so.* -> /lib/<name>`；其余未识别运行态文件不拷入 `deploy/` 树，记为 `unmapped = true`、`board_path = null` 并在 `unmapped_warnings` 告警，需在 `[[base_build.deploy.rules]]` 中显式声明。
 - **板端同步方式**：
-  - **直接同步**：在 Base 工程内运行 `sycc deploy --device <name|ip> [--component <name>] [--category <cat>] [--dest /tmp/...|--apply-system|--dry-run]`（底层对 ARM64/X86_64 自动调用 `sydb` 做 SHA-256 校验传输，其余架构回退内置 FTP；直接写板端系统路径需显式 `--apply-system`，详见下文「设备管理与产物部署」）。
-  - **清单定制同步**：需自定义筛选或脚本化增量推送时，运行 `sycc base deploy-list <base> --platform <PLAT> [--component ...] [--category ...] --json` 导出 `deploy_root`、`local_path`、`board_path`、`sha256`、`size`，再交由 `sylixos` 技能的 `sydb` 按需同步。
+  - **直接同步**：在 Base 工程内运行 `sycc deploy --device <name|ip> [--component <name>] [--category <cat>] [--dest /tmp/...|--apply-system|--dry-run] [--verify size|sha256|none]`（全架构统一使用内置原生 FTP 原子部署；直接写板端系统路径需显式 `--apply-system`，详见下文「设备管理与产物部署」）。
+  - **清单定制同步**：需自定义筛选或外部脚本增量推送时，运行 `sycc base deploy-list <base> --platform <PLAT> [--component ...] [--category ...] --json` 导出 `deploy_root`、`local_path`、`board_path`、`sha256`、`size` 供外部分发使用。
 
 ### 内核静态库（klib）与 BSP
 
@@ -292,25 +291,30 @@ sycc migrate [--dir <path>] [--force] [--remove-legacy] [--json]
 ### 设备管理与产物部署
 
 ```bash
-sycc device add <name> <host> [--platform <plat>] [--transport auto|sydb|ftp] \
-  [--sydb-port N] [--sydb-token <tok>] [--ftp-port N] [--ftp-user <u>] [--ftp-password <p>] [--dest <path>] [--default]
+sycc device add <name> <host> [--platform <plat>] [--ftp-port N] [--ftp-user <u>] [--ftp-password <p>] \
+  [--dest <path>] [--default]
 sycc device list [--json]
 sycc device rm <name>
 sycc deploy [-d|--device <name|ip>] [--platform <plat>] [--base <base>] [--profile <name>] [--out-dir <dir>] \
-  [--dest <board_dir>] [--transport auto|sydb|ftp] [--sydb-bin <path>] [--sydb-port N] \
-  [--ftp-port N] [--ftp-user <u>] [--ftp-password <p>] [--component <name>] [--category <cat>] \
-  [--apply-system] [--load] [--dry-run] [--json]
+  [--dest <board_dir>] [--ftp-port N] [--ftp-user <u>] [--ftp-password <p>] \
+  [--verify size|sha256|none] [--component <name>] [--category <cat>] \
+  [--apply-system] [--dry-run] [--json]
 ```
 
-- `deploy` 按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位），打印本次部署的 profile 并在存在更新的其他 profile 产物时告警；亦可通过 `sycc build --deploy [<device>]` 构建后联动部署；`auto` 下 ARM64/X86_64 优先调用 `sydb`（`mkdir` + `put --verify` SHA-256 核验，`.ko` 可传 `--load` 执行 `modulereg`），其余架构自动回退内置被动模式 FTP。
-- 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署；`deploy` 拦截直接写入 `/` 根文件，并对非标准 SylixOS 顶层目录（如 `/share`）在 `sydb mkdir` 前预检板端 `/`，防止在内存 `rootFs` 创建无法写文件的空目录触发 `ENOSYS`（安装树含 `share/man` 等路径时配置 `[deploy].include`/`exclude`）。板端运行命令、日志/探针、调试与串口操作归 `sylixos` 技能（`sydb`）。
+- `device list --json` 自动将已保存的 `ftp_password` 脱敏为 `"<redacted>"`，不输出明文密码。
+- `deploy` 全架构统一使用内置原生被动模式 FTP（零外部依赖，与 `sydb` 零互相依赖），按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位），打印本次部署的 profile 并在存在更新的其他 profile 产物时告警；亦可通过 `sycc build --deploy [<device>] [--deploy-dest <board_dir>] [--deploy-verify size|sha256|none] [--deploy-dry-run]` 构建后联动部署。
+- **传输、原子替换与校验机制**：
+  - FTP 连接参数优先级：`CLI（--ftp-port/--ftp-user/--ftp-password）> 环境变量（SYCC_FTP_PORT/SYCC_FTP_USER/SYCC_FTP_PASSWORD）> device 配置 > 默认 21/root/root`。
+  - 单文件采用同目录临时文件 `STOR` -> 完整性校验（`--verify` 默认 `size` 核对字节数拦截断流假 `226`，`sha256` 流式 `RETR` 回读比对 SHA-256，`none` 跳过）-> `SITE CHMOD` 同步文件权限 -> `RNFR`/`RNTO` 原子替换（支持安全覆盖正在运行的 ELF，失败自动 `DELE` 清理临时文件且保留原文件）；整批完成后发一次 `SITE SYNC` 落盘（服务端不支持返回 `500` 时仅记录 warning 不阻断）。
+  - `--json` 输出保留 `"transport": "ftp"` 并包含 `"verify": "size"|"sha256"|"none"`。
+- **安全护栏与职责边界**：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署；静态拒绝 `/` 根文件、`/dev`/`/proc`/`/sys`、`-` 开头路径段与超 512 字节路径，并在上传前通过 `CWD /<top>` 与 `NLST /` 预检板端顶层目录（绝不自动 `MKD /<top>` 污染内存 `rootFs`，安装树含 `share/man` 等路径时配置 `[deploy].include`/`exclude`）。板端运行命令、`.ko` 模块加载（`modulereg`）、日志/探针、调试与串口操作归 `sylixos` 技能（`sydb` / Telnet）。
 
 ### 多 Profile 构建、环境与静态分析导出
 
 ```bash
 sycc build [profile 选项] [--all-targets] [--cmake-bin <path>] [--policy-min <ver>] [-j N] [-D K=V...] \
   [--target <t>...] [--clean-config] [--no-install] [--strip|--no-strip] [--verbose] \
-  [--deploy [<device>]] [--deploy-dest <board_dir>] [--deploy-load] [--deploy-dry-run]
+  [--deploy [<device>]] [--deploy-dest <board_dir>] [--deploy-verify size|sha256|none] [--deploy-dry-run]
 sycc env [profile 选项] [--shell|--explain|--json|--clang-args [--cxx|--c] [--format extra-args|args|clangd|json]]
 sycc compile-db [profile 选项] [--input <path>] [--output <path>] [--in-place] [--json]
 sycc cmake [profile 选项] [--cmake-bin <path>] [--policy-min <ver>] [--build-dir <dir>] [-- <cmake 参数>...]
@@ -371,5 +375,6 @@ sycc publish [armory.json|dir] [--platform <plat>...] [--base <base>] [--profile
 | `SYCC_REFRESH_DEPS=1` | 强制联网查询远端刷新 SemVer 范围与 `latest` 依赖缓存（默认优先本地缓存离线解析） |
 | `SYCC_NO_CCACHE=1` | 单次禁用 wrapper 内置 `ccache` |
 | `SYCC_QUIET_CCACHE_WARN=1` | 静默检测到外层 `CCACHE_DISABLE=1` 时的告警（优先移除外层 `CMAKE_*_COMPILER_LAUNCHER=ccache`） |
-| `SYCC_BASE` / `SYCC_CONFIG` / `SYCC_COMPILER_ROOT` | 覆盖默认 Base、本机配置文件路径与交叉工具链根目录 |
+| `SYCC_BASE` / `SYCC_DEVICE` / `SYCC_CONFIG` / `SYCC_COMPILER_ROOT` | 覆盖默认 Base、默认部署设备、本机配置文件路径与交叉工具链根目录 |
+| `SYCC_FTP_PORT` / `SYCC_FTP_USER` / `SYCC_FTP_PASSWORD` | 覆盖 FTP 端口与凭据（优先级低于 CLI 参数、高于设备配置与默认 `21/root/root`） |
 | `XDG_CACHE_HOME` | 控制 `sycc` 缓存根目录（含依赖缓存与存量 Base 只读探针缓存 `$XDG_CACHE_HOME/sycc/inferred-abi/`，默认 `~/.cache/sycc/`） |

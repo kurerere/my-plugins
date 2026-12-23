@@ -1,6 +1,6 @@
 ---
 name: sycc
-description: SylixOS 交叉编译工具集 sycc 的配置、环境体检、Base/klib/BSP 隔离构建、板端部署清单、应用/库/.ko 构建、静态分析导出、离线 ELF/ABI 校验、.rlproject 迁移与 Armory 打包发布。触发场景：使用或配置 sycc 与 .sycc/config.toml（kind = app|lib|ko|mixed|base|klib|bsp）、执行 sycc doctor 检查工具链物理路径与许可证、通过 sycc base build/register/unpack/inspect/diff/deploy-list 构建管理多平台 Base 及板端运行态部署视图（deploy/<PLAT>/<Profile>/ 与 deploy-manifest.json）、构建内核静态库（sycc klib build）与 BSP（sycc bsp build/verify）、多架构交叉编译应用/共享库/.ko（CMake/Autotools/Make/GYP）、管理命名多 Profile 与 global/scoped 分层只读依赖（sycc dep fetch）、执行 sycc verify（含 --base-self-check）离线校验、导出 sycc compile-db / --clang-args、从 .rlproject/.armoryrc.json 迁移至 .sycc/，或经 sycc package / sycc publish 打包发布 Armory 制品。不负责板端实际上传、运行与调试（sydb/Telnet/FTP/GDB）、AcoHub/离线手册检索、通用 C/C++ API 移植差异、旧 rl-* 工作区维护或远端 armory search/install（归 sylixos 技能）。
+description: SylixOS 交叉编译工具集 sycc 的配置、脚手架创建、环境体检、Base/klib/BSP 隔离构建、板端部署与部署清单、应用/库/.ko 构建、静态分析导出、离线 ELF/ABI 校验、.rlproject 迁移与 Armory 打包发布。触发场景：使用或配置 sycc 与 .sycc/config.toml（kind = app|lib|ko|mixed|base|klib|bsp）、sycc create 新建工程、sycc device/deploy 上传产物到开发板、执行 sycc doctor 检查工具链物理路径与许可证、通过 sycc base build/register/unpack/inspect/diff/deploy-list 构建管理多平台 Base 及板端运行态部署视图（deploy/<PLAT>/<Profile>/ 与 deploy-manifest.json）、构建内核静态库（sycc klib build）与 BSP（sycc bsp build/verify）、多架构交叉编译应用/共享库/.ko（CMake/Autotools/Make/GYP/Custom）、管理命名多 Profile 与 global/scoped 分层只读依赖（sycc dep fetch）、执行 sycc verify（含 --base-self-check）离线校验、导出 sycc compile-db / --clang-args、从 .rlproject/.armoryrc.json 迁移至 .sycc/，或经 sycc package / sycc publish 打包发布 Armory 制品。不负责板端运行调试、串口与 GDB（sydb/Telnet/GDB）、AcoHub/离线手册检索、通用 C/C++ API 移植差异、旧 rl-* 工作区维护或远端 armory search/install（归 sylixos 技能）。
 ---
 
 # sycc
@@ -31,7 +31,7 @@ description: SylixOS 交叉编译工具集 sycc 的配置、环境体检、Base/
 
 | 主题 | 参考 |
 | --- | --- |
-| 本机与工程 `.sycc/config.toml`（含 `base`/`klib`/`bsp` 配置字段表）、全部子命令（`doctor`/`base`/`klib`/`bsp`/`build`/`env`/`compile-db`/`dep`/`verify`/`package`/`publish`）、板端部署视图与环境变量排错 | [config-and-cli.md](references/config-and-cli.md) |
+| 本机与工程 `.sycc/config.toml`（含 `install_prefix`、`[deploy]`、`[devices]` 与 `base`/`klib`/`bsp` 字段表）、全部子命令（`create`/`device`/`deploy`/`doctor`/`base`/`klib`/`bsp`/`build`/`env`/`compile-db`/`dep`/`verify`/`package`/`publish`）、板端部署视图与环境变量排错 | [config-and-cli.md](references/config-and-cli.md) |
 | 底层机制（`cc1` 路径与 `lcsproxy` SHM、双层 Base 元数据与只读探针缓存、`BasePassthrough` multilib 补齐、`libstdc++.so` emutls 校验、`--base-self-check` 规则）与 SylixOS ABI 避坑点 | [abi-and-troubleshooting.md](references/abi-and-troubleshooting.md) |
 
 ## 高频核心约束

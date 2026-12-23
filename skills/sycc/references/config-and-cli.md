@@ -2,16 +2,22 @@
 
 ## 本机配置
 
-本机配置 `~/.config/sycc/config.toml` 集中管理 `default_base`、`compiler_root`、`extra_compiler_roots`、`cache_dir`、`ccache`、`ccache_bin`、`armory_bin`、`[bases]` 别名与 `[dep_prefixes.<alias>]` 架构路径映射，避免在代码仓写死宿主机路径（`sycc base register` 可原子写入 `[bases]` 与 `default_base`，不生成 `.bak`）：
+本机配置 `~/.config/sycc/config.toml` 集中管理 `default_base`、`default_device`、`compiler_root`、`extra_compiler_roots`、`cache_dir`、`ccache`、`ccache_bin`、`armory_bin`、`sydb_bin`、`[bases]` 别名、`[devices.<name>]` 开发板连接参数与 `[dep_prefixes.<alias>]` 架构路径映射，避免在代码仓写死宿主机路径（`sycc base register` 与 `sycc device add/rm` 可原子写入，不生成 `.bak`）：
 
 ```toml
 default_base = "lts365"
+default_device = "pi5"
 compiler_root = "/opt/acoinfo/realevo-stream/compiler"
 ccache = "auto"
 
 [bases]
 lts365 = "/path/to/base-lts365"
 ecs390 = "/path/to/base-ecs390"
+
+[devices.pi5]
+host = "10.12.8.189"
+platform = "ARM64_GENERIC"
+transport = "auto"
 
 [dep_prefixes.vsoa]
 ARM64_GENERIC = "/path/to/vsoa-arm64"
@@ -35,7 +41,12 @@ base = "lts365"
 [build]
 default_profile = "dev"
 out_dir = ".sycc/out"
+install_prefix = "/apps/demo-app"   # 单一真相源：联动 install、package 与 deploy 默认板端路径
 strip = false
+
+[deploy]
+# 可选：dest = "/tmp/demo"、include = [...]、exclude = ["*.debug"]、files = [{ src = "...", dst = "/...", mode = "0755" }]
+exclude = ["*.debug"]
 
 [deps]
 prefixes = ["libarchive"]
@@ -261,21 +272,41 @@ sycc bsp verify [out_dir] [--manifest <path>] [--base <base>] [--arch|--platform
 - `bsp build`：强校验 Base `libsylixos.a`、`symbol.{c,h}` 及每个 klib 的 `base_abi_hash == base.abi_hash`（不匹配即失败退出），屏蔽 `WORKSPACE_*`，两步防竞态执行 Make（先单线程预生成 `config.h`/`bspVersion.h`/`symbol.c`，再并行 `all`），执行可选 `[bsp.post_build]` 并写入 `.sycc-bsp.json`，默认自动执行 `bsp verify`（`--skip-verify` 跳过）。
 - `bsp verify`：离线校验 `.sycc-bsp.json` 制品 SHA256、Base 与 klib `abi_hash`、`ET_EXEC` 架构/入口/段、DTB 魔数 `0xd00dfeed` 及可选 boot image。
 
-### 工程初始化与迁移
+### 工程脚手架、初始化与迁移
 
 ```bash
+sycc create <name> [--lang cpp|c] [--kind app|lib|ko|mixed|base|klib|bsp] \
+  [--platform <plat>...] [--install-prefix <path>] [--base <alias>] [--dir <path>] [--force]
 sycc init [--name <name>] [--kind app|lib|ko|mixed|base|klib|bsp] \
-  [--build-system cmake|autotools|make|gyp|custom] [--arch <plat>...] [--force]
+  [--build-system cmake|autotools|make|gyp|custom] [--platform <plat>...] \
+  [--install-prefix <path>] [--base <alias>] [--force]
 sycc migrate [--dir <path>] [--force] [--remove-legacy] [--json]
 ```
 
-- `init` 在当前目录生成 `.sycc/{.gitignore,config.toml,SYLIXOS.md}`（`app`/`lib`/`ko`/`mixed` 同时生成 `ARMORY_README.md`；`base`/`klib`/`bsp` 不生成），`--arch` 可重复传入多个平台。
+- `create` 生成开箱即编的最小工程（`CMakeLists.txt`、`src/`、`.sycc/` 与 `.gitignore`），`app` 默认 `install_prefix = "/apps/<slug>"`、`ko` 默认 `"/lib/modules"` 且 `strip = false`、`lib` 默认 `"/usr/local"`，`[[armory]]` 省略 `include` 时自动复用 `[build].install_prefix`。
+- `init` 在当前目录生成 `.sycc/{.gitignore,config.toml,SYLIXOS.md}`（`app`/`lib`/`ko`/`mixed` 同时生成 `ARMORY_README.md`；`base`/`klib`/`bsp` 不生成），`--platform`（别名 `--arch`）支持重复传参或逗号分隔。
 - `migrate` 从 `.rlproject/` 与 `.armoryrc.json` / `armory.json` 迁移至 `.sycc/`，默认保留旧文件；构建与校验通过后再按需传 `--remove-legacy` 清理。
+
+### 设备管理与产物部署
+
+```bash
+sycc device add <name> <host> [--platform <plat>] [--transport auto|sydb|ftp] \
+  [--sydb-port N] [--sydb-token <tok>] [--ftp-port N] [--ftp-user <u>] [--ftp-password <p>] [--dest <path>] [--default]
+sycc device list [--json]
+sycc device rm <name>
+sycc deploy [-d|--device <name|ip>] [--platform <plat>] [--base <base>] [--profile <name>] [--out-dir <dir>] \
+  [--dest <board_dir>] [--transport auto|sydb|ftp] [--sydb-bin <path>] [--sydb-port N] \
+  [--ftp-port N] [--ftp-user <u>] [--ftp-password <p>] [--component <name>] [--category <cat>] \
+  [--apply-system] [--load] [--dry-run] [--json]
+```
+
+- `deploy` 按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位）；`auto` 下 ARM64/X86_64 优先调用 `sydb`（`mkdir` + `put --verify` SHA-256 核验，`.ko` 可传 `--load` 执行 `modulereg`），其余架构自动回退内置被动模式 FTP。
+- 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署。运行、调试与串口操作仍归 `sylixos` 技能（`sydb`）。
 
 ### 多 Profile 构建、环境与静态分析导出
 
 ```bash
-sycc build [profile 选项] [--cmake-bin <path>] [--policy-min <ver>] [-j N] [-D K=V...] \
+sycc build [profile 选项] [--all-targets] [--cmake-bin <path>] [--policy-min <ver>] [-j N] [-D K=V...] \
   [--target <t>...] [--clean-config] [--no-install] [--strip|--no-strip] [--verbose]
 sycc env [profile 选项] [--shell|--explain|--json|--clang-args [--cxx|--c] [--format extra-args|args|clangd|json]]
 sycc compile-db [profile 选项] [--input <path>] [--output <path>] [--in-place] [--json]
@@ -283,7 +314,7 @@ sycc cmake [profile 选项] [--cmake-bin <path>] [--policy-min <ver>] [--build-d
 sycc run [profile 选项] -- <命令>...
 ```
 
-- `build` 单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256`）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（目标根前缀且未设 `DESTDIR` 时自动重定向至 `install_dir`）；`--clean-config` 清理当前 profile 的 `build_dir` 与 stamp 强制重新配置。
+- `build` 按 `[project].kind`（`base`/`klib`/`bsp`）与 `build_system`（`cmake`/`make`/`autotools`/`custom`）统一分发，支持 `--platform`（`--arch` 别名）与 `--all-targets`。CMake 路径单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256`）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（`ko` 模式自动禁用 `--strip`）。
 - `env`：`--shell` 输出可直接 `eval` 的 `env.sh`；`--explain` 打印工具链、头/库目录、`scoped` 依赖变量与符号 rsp 展开结果；`--clang-args` 导出目标架构的 Clang 兼容编译参数（默认 C++，`--c` 切 C；默认 `extra-args`，`--json` 时默认 `json`），自动过滤 GCC 专有标志，可用于 `clang-tidy` 或生成 `.clangd`（`--format clangd`）。
 - `compile-db` 展开 `compile_commands.json`（默认当前 profile 的 `<build_dir>/compile_commands.json`，未传 `--output` 或传 `--in-place` 时原地原子写回，幂等且跳过已展开条目与汇编文件），把 wrapper 隐藏的 `--target`/`-DSYLIXOS`/ABI 标志/头路径写入条目并过滤 Clang 不兼容标志。
 - `cmake` 配置阶段自动注入自包含 `toolchain.cmake`、`CMAKE_BUILD_TYPE` 及当前 profile 的 `cmake_defines`/`cmake_args`；传入 `--build` / `--install` 时直接透传（目标根前缀自动补 `DESTDIR`）。CMake 4.x 下旧上游工程可传 `--policy-min 3.5`。
@@ -317,14 +348,15 @@ sycc verify [targets...] [--base <base>] [--arch <plat>] [--profile <name>] \
 ### Armory 打包与发布
 
 ```bash
-sycc package [--arch <plat>...] [--base <base>] [--profile <name>] [--dep-prefix <dir|alias>...] \
+sycc package [--platform <plat>...] [--base <base>] [--profile <name>] [--dep-prefix <dir|alias>...] \
   [--out-dir <dir>] [--package <name>...] [--version <ver>] [--skip-verify] [--allow-build-meta] [--json]
-sycc publish <armory.json|dir> [--repo <alias>] [--access public|visible|private] \
-  [--dry-run] [--force] [--tag <tag>...] [--no-verify-info] [--json]
+sycc publish [armory.json|dir] [--platform <plat>...] [--base <base>] [--profile <name>] [--package <name>...] \
+  [--version <ver>] [--out-dir <dir>] [--skip-verify] [--allow-build-meta] [--repo <alias>] \
+  [--access public|visible|private] [--dry-run] [--force] [--tag <tag>...] [--no-verify-info] [--json]
 ```
 
-- `package` 按 `[[armory]].profile`（CLI `--profile` 可临时覆盖）定位对应命名 profile 的 `install_dir` 与依赖闭包（含 `scoped` 依赖），按显式白名单在临时 staging 目录打包可复现 USTAR `.tar.gz`（支持 `SOURCE_DATE_EPOCH`），保留原构建目录未剥离符号的 ELF 供 GDB 使用；默认执行 strip 前校验、交叉 `strip`（校验 `PT_LOAD` 段哈希不变）、strip 后校验及沙箱解压后校验，输出干净的 `armory.json`、`README.md` 与 `SHA256SUMS`。
-- `publish` 要求 `armory >= 2.2.0`（完整 `--json`/`--no-input`/`--dry-run` 自动化能力），强制先执行 `armory publish --dry-run --json --no-input` 预检，默认拒绝覆盖已有版本，发布后默认回查远端 `armory info`（`--no-verify-info` 跳过）。实际发布须先获授权。
+- `package` 按 `[[armory]].profile`（CLI `--profile` 可临时覆盖）定位对应命名 profile 的 `install_dir` 与依赖闭包（含 `scoped` 依赖），未显式填写 `include`/`files` 且 `install_prefix != "/"` 时自动沿用 `[build].install_prefix`；按可复现 USTAR `.tar.gz` 打包（支持 `SOURCE_DATE_EPOCH`），保留原构建目录未剥离符号的 ELF 供 GDB 使用，默认执行 strip 前/后与沙箱解压后三级校验并输出 `armory.json`、`README.md` 与 `SHA256SUMS`。
+- `publish` 省略路径参数时自动先执行 `package` 再发布；要求 `armory >= 2.2.0`，强制先执行 `armory publish --dry-run --json --no-input` 预检，默认拒绝覆盖已有版本，发布后默认回查远端 `armory info`（`--no-verify-info` 跳过）。实际发布须先获授权。
 
 ## 诊断与环境变量排错
 

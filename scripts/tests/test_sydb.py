@@ -15,7 +15,7 @@ SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "sylixos"
 sys.path.insert(0, str(SKILL_DIR / "scripts"))
 
 import sydb as sydb_cli
-from sydb_lib import bootstrap, client as client_mod, observe, protocol as proto
+from sydb_lib import bootstrap, client as client_mod, daemon, observe, protocol as proto
 from sydb_lib.serial_proxy import SerialHub, TelnetFilter
 
 
@@ -242,6 +242,60 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(a_read.retries, 2)
         a_rm = p.parse_args(["--board", "10.0.0.1", "rm", "-r", "/tmp/d", "--timeout", "180"])
         self.assertEqual(a_rm.timeout, 180.0)
+
+    def test_daemon_call_eof_error_and_stop_force_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "hostd.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+
+            def serve_eof():
+                c, _ = srv.accept()
+                try:
+                    c.recv(4096)
+                finally:
+                    c.close()
+                    srv.close()
+
+            t = threading.Thread(target=serve_eof, daemon=True)
+            t.start()
+            with mock.patch.object(daemon, "SOCK_PATH", sock_path):
+                with self.assertRaises(ConnectionError) as ctx:
+                    daemon.daemon_call({"action": "status"}, timeout=2.0)
+            t.join(timeout=2.0)
+            self.assertIn("closed connection before responding", str(ctx.exception))
+            self.assertNotIn("Expecting value", str(ctx.exception))
+
+        p = sydb_cli.build_parser()
+        self.assertFalse(p.parse_args(["daemon", "stop"]).force)
+        self.assertTrue(p.parse_args(["daemon", "stop", "--force"]).force)
+
+        st = daemon._State()
+        rpc = daemon._ActiveRpc(1, "board_call", host="10.0.0.1", method="exec_cmd")
+        st.active_rpcs[1] = rpc
+        busy_resp = daemon._handle_rpc(st, {"action": "stop"})
+        self.assertFalse(busy_resp["ok"])
+        self.assertTrue(busy_resp["busy"])
+        self.assertEqual(busy_resp["active_rpcs"], 1)
+        self.assertFalse(st.stop_event.is_set())
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=True),
+            mock.patch.object(sydb_cli, "daemon_call", return_value=busy_resp),
+            redirect_stdout(out),
+        ):
+            rc = sydb_cli.main(["--json", "daemon", "stop"])
+        self.assertEqual(rc, 1)
+        self.assertTrue(json.loads(out.getvalue())["busy"])
+
+        forced_resp = daemon._handle_rpc(st, {"action": "stop", "force": True})
+        self.assertTrue(forced_resp["ok"])
+        self.assertTrue(forced_resp["forced"])
+        self.assertEqual(forced_resp["aborted_rpcs"], 1)
+        self.assertTrue(st.stop_event.is_set())
+        self.assertTrue(rpc.cancel_event.is_set())
 
 
 if __name__ == "__main__":

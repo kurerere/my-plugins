@@ -139,6 +139,17 @@ def _ensure_daemon_bg() -> None:
     raise RuntimeError("failed to start sydb host daemon")
 
 
+def _env_sydb_timeout() -> float | None:
+    raw = os.environ.get("SYDB_TIMEOUT", "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
 def _decode_daemon_data(method: str, data):
     def _decode_entry(ent):
         if isinstance(ent, dict) and "data_b64" in ent:
@@ -453,7 +464,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dm = sub.add_parser("daemon")
     dsub = p_dm.add_subparsers(dest="dm_cmd", required=True)
     dsub.add_parser("start")
-    dsub.add_parser("stop")
+    p_dm_stop = dsub.add_parser("stop")
+    p_dm_stop.add_argument("--force", action="store_true")
     dsub.add_parser("status")
     dsub.add_parser("_serve")
     return parser
@@ -471,9 +483,13 @@ def _dispatch(args) -> int:
             return 0
         if args.dm_cmd == "stop":
             if daemon_running():
-                _emit(daemon_call({"action": "stop"}), args.json)
-            else:
-                _emit({"ok": True, "already_stopped": True}, args.json)
+                stop_req: dict = {"action": "stop"}
+                if args.force:
+                    stop_req["force"] = True
+                r = daemon_call(stop_req)
+                _emit(r, args.json)
+                return 0 if r.get("ok") else 1
+            _emit({"ok": True, "already_stopped": True}, args.json)
             return 0
         if args.dm_cmd == "status":
             if daemon_running():
@@ -645,6 +661,8 @@ def _dispatch(args) -> int:
         direct_cmd = True
     use_daemon = (not args.direct) and daemon_running() and (not direct_cmd)
 
+    env_timeout = _env_sydb_timeout()
+
     def call_board(method: str, _rpc_timeout: float | None = None, _rpc_retries: int | None = None, **kwargs):
         if use_daemon:
             rpc_kw = dict(kwargs)
@@ -661,12 +679,13 @@ def _dispatch(args) -> int:
                 "method": method,
                 "kwargs": rpc_kw,
             }
-            if _rpc_timeout is not None:
-                req["timeout"] = float(_rpc_timeout)
+            eff_rpc_timeout = float(_rpc_timeout) if _rpc_timeout is not None else env_timeout
+            if eff_rpc_timeout is not None:
+                req["timeout"] = eff_rpc_timeout
             if _rpc_retries is not None:
                 req["retries"] = int(_rpc_retries)
             base_wait = max(
-                float(_rpc_timeout) if _rpc_timeout is not None else 30.0,
+                eff_rpc_timeout if eff_rpc_timeout is not None else 30.0,
                 float(kwargs.get("timeout_ms", 10000)) / 1000.0 + 15.0,
             )
             r = daemon_call(req, timeout=max(35.0, base_wait + 10.0))

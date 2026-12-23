@@ -17,7 +17,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `reboot [--wait-ready 60] [--power-cmd CMD] [--idle-timeout 1800]`：直连执行重启（传 `--power-cmd` 走外部复位命令；否则 boardd 可达时发 `sync`+`reboot`，不可达时走 Telnet），等待旧端口断开并确认 `new_pid != old_pid` 后刷新本地 state。
 - `lease <status|acquire|renew|release> [--owner STR] [--id STR] [--note STR] [--ttl-ms 60000]`：纯内存态租约；有效期内阻止空闲自退，冲突时返回 `EBUSY` 与当前持有者信息。`boardd` 重启自动清空。
 - `tmp create [ws_id]` / `tmp ls` / `tmp rm [ws_id] [--all]` / `tmp clean`：管理 `/tmp/sydb/<id>` 托管临时工作区；配合全局 `--workspace <id>` 时相对路径自动映射至该目录，绝对路径不变。
-- `daemon start | stop | status`：管理宿主侧 `hostd.sock` 池化守护；主连接被慢请求（如 `exec`/`shell`）占用时自动启用每板最多 4 条并发辅助连接以消除 `read`/`proc_status` 队头阻塞；仅对只读幂等请求（含 `read_many`）做重连重试并按总预算拆分单次尝试超时（默认 socket 超时 `30s`，可通过 `SYDB_TIMEOUT` 覆盖），不重放 `lease` 与写/执行/控制请求。
+- `daemon start | stop [--force] | status`：管理宿主侧 `hostd.sock` 池化守护；主连接被慢请求（如 `exec`/`shell`）占用时自动启用每板最多 4 条并发辅助连接以消除 `read`/`proc_status` 队头阻塞；仅对只读幂等请求（含 `read_many`）做重连重试并按总预算拆分单次尝试超时（默认 socket 超时 `30s`，可通过 `SYDB_TIMEOUT` 覆盖并透传给 `hostd`），不重放 `lease` 与写/执行/控制请求。`status` 返回 `active_rpcs`/`active_calls`；`stop` 在有在途 RPC 时默认拒绝停止并返回 `busy: true`（退出码 `1`，避免多会话共享 `hostd` 时误杀长任务），确需强停传 `--force`。CLI 断连、`stop --force` 或 `boardd shutdown` 会沿 `CLI -> hostd -> boardd` 传播取消并 `SIGKILL` 回收在途 `exec` 进程组。
 
 ### 文件、检索与追踪
 - `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要，返回 `{"count": N, "entries": [...]}` 对象格式。不存在的路径仍返回退出码 `0`，判存在性须检查各 `entries[i]["exists"]` 字段。

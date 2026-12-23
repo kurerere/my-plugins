@@ -3,6 +3,8 @@ import errno
 import ftplib
 import json
 import os
+import select
+import signal
 import socket
 import socketserver
 import threading
@@ -75,16 +77,143 @@ _IDEMPOTENT_METHODS = frozenset({
 _MAX_EXTRA_CLIENTS_PER_BOARD = 3
 
 
+class _ActiveRpc:
+    def __init__(
+        self,
+        rpc_id: int,
+        action: str,
+        host: str = "",
+        method: str = "",
+        peer_sock: socket.socket | None = None,
+    ):
+        self.rpc_id = rpc_id
+        self.action = action
+        self.host = host
+        self.method = method
+        self.peer_sock = peer_sock
+        self.started_at = time.monotonic()
+        self.cancel_event = threading.Event()
+        self.cancel_reason = ""
+        self.cli: BoardClient | None = None
+
+    def summary(self, now: float) -> dict:
+        item: dict = {
+            "id": self.rpc_id,
+            "action": self.action,
+            "elapsed_s": round(max(0.0, now - self.started_at), 2),
+        }
+        if self.host:
+            item["host"] = self.host
+        if self.method:
+            item["method"] = self.method
+        return item
+
+
 class _State:
     def __init__(self):
         self.mu = threading.Lock()
+        self.rpc_cond = threading.Condition(self.mu)
         self.clients: dict[tuple[str, int], tuple[threading.Lock, BoardClient]] = {}
         self.extra_clients: dict[tuple[str, int], list[tuple[threading.Lock, BoardClient]]] = {}
         self.serials: dict[str, SerialHub] = {}
         self.forwards: dict[str, LocalForwarder | RemoteForwarder] = {}
+        self.active_rpcs: dict[int, _ActiveRpc] = {}
+        self.rpc_seq = 0
+        self.handler_count = 0
+        self.stopping = False
         self.fwd_seq = 0
         self.last_active = time.monotonic()
         self.stop_event = threading.Event()
+
+
+def _active_calls_locked(state: _State) -> list[dict]:
+    now = time.monotonic()
+    return [rpc.summary(now) for rpc in state.active_rpcs.values()]
+
+
+def _abort_client_socket(cli: BoardClient | None) -> None:
+    if cli is None:
+        return
+    sock = getattr(cli, "sock", None)
+    if sock is None:
+        return
+    shutdown = getattr(sock, "shutdown", None)
+    if callable(shutdown):
+        try:
+            shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _request_force_stop(state: _State, reason: str) -> int:
+    clis: list[BoardClient] = []
+    aborted = 0
+    with state.mu:
+        state.stopping = True
+        state.stop_event.set()
+        for rpc in state.active_rpcs.values():
+            if not rpc.cancel_event.is_set():
+                rpc.cancel_reason = reason
+                rpc.cancel_event.set()
+                aborted += 1
+            if rpc.cli is not None:
+                clis.append(rpc.cli)
+        state.rpc_cond.notify_all()
+    for cli in clis:
+        _abort_client_socket(cli)
+    return aborted
+
+
+def _watch_active_rpcs(state: _State) -> None:
+    hup_mask = select.POLLHUP | select.POLLERR | select.POLLNVAL
+    while True:
+        targets: list[tuple[_ActiveRpc, int]] = []
+        with state.mu:
+            if state.stop_event.is_set():
+                return
+            for rpc in state.active_rpcs.values():
+                if rpc.cancel_event.is_set() or rpc.peer_sock is None:
+                    continue
+                try:
+                    fd = rpc.peer_sock.fileno()
+                except (OSError, ValueError):
+                    continue
+                if fd >= 0:
+                    targets.append((rpc, fd))
+            if not targets:
+                state.rpc_cond.wait(timeout=0.5)
+                continue
+        poller = select.poll()
+        fd_map: dict[int, _ActiveRpc] = {}
+        for rpc, fd in targets:
+            try:
+                poller.register(fd, 0)
+                fd_map[fd] = rpc
+            except (OSError, ValueError):
+                continue
+        if not fd_map:
+            time.sleep(0.05)
+            continue
+        try:
+            events = poller.poll(100)
+        except OSError:
+            continue
+        to_abort: list[BoardClient] = []
+        if events:
+            with state.mu:
+                for fd, revents in events:
+                    if not (revents & hup_mask):
+                        continue
+                    rpc = fd_map.get(fd)
+                    if rpc is None:
+                        continue
+                    if state.active_rpcs.get(rpc.rpc_id) is rpc and not rpc.cancel_event.is_set():
+                        rpc.cancel_reason = "client disconnected"
+                        rpc.cancel_event.set()
+                        if rpc.cli is not None:
+                            to_abort.append(rpc.cli)
+        for cli in to_abort:
+            _abort_client_socket(cli)
 
 
 def _get_client_entry(state: _State, host: str, port: int, token: str, arch: str = "") -> tuple[threading.Lock, BoardClient]:
@@ -219,7 +348,7 @@ def _handle_shutdown_call(state: _State, host: str, port: int, cli: BoardClient,
         return {"ok": False, "error": str(exc)}
 
 
-def _handle_board_call(state: _State, req: dict) -> dict:
+def _handle_board_call(state: _State, req: dict, rpc: _ActiveRpc | None = None) -> dict:
     host = req["host"]
     port = int(req.get("port", DEFAULT_PORT))
     token = req.get("token", "")
@@ -239,6 +368,11 @@ def _handle_board_call(state: _State, req: dict) -> dict:
         max_attempts = 2
     lock, cli = _acquire_client_entry(state, host, port, token, arch, allow_pool=(method != "shutdown"))
     try:
+        if rpc is not None:
+            with state.mu:
+                if rpc.cancel_event.is_set():
+                    return {"ok": False, "aborted": True, "error": rpc.cancel_reason or "request aborted"}
+                rpc.cli = cli
         if method == "shutdown":
             return _handle_shutdown_call(state, host, port, cli, bool(kwargs.get("keep_files", False)))
         last_exc: Exception | None = None
@@ -248,11 +382,17 @@ def _handle_board_call(state: _State, req: dict) -> dict:
         t_start = time.monotonic()
         has_temp_timeout = callable(getattr(type(cli), "_temp_timeout", None))
         for attempt in range(max_attempts):
+            if rpc is not None and rpc.cancel_event.is_set():
+                cli.close()
+                return {"ok": False, "aborted": True, "error": rpc.cancel_reason or "request aborted"}
             sent = False
             reused = cli.sock is not None
             try:
                 if cli.sock is None:
                     cli.connect(auto_bootstrap=True)
+                if rpc is not None and rpc.cancel_event.is_set():
+                    cli.close()
+                    return {"ok": False, "aborted": True, "error": rpc.cancel_reason or "request aborted"}
                 sent = True
                 attempt_timeout: float | None = None
                 if has_temp_timeout:
@@ -269,17 +409,32 @@ def _handle_board_call(state: _State, req: dict) -> dict:
                     res = getattr(cli, method)(**kwargs)
                 return {"ok": True, "data": _encode_result(method, res)}
             except SydbError as exc:
+                if rpc is not None and rpc.cancel_event.is_set():
+                    cli.close()
+                    return {"ok": False, "aborted": True, "error": rpc.cancel_reason or "request aborted"}
                 return {"ok": False, "code": exc.code, "error": exc.message}
             except (OSError, proto.ProtocolError) as exc:
                 last_exc = exc
                 cli.close()
+                if rpc is not None and rpc.cancel_event.is_set():
+                    return {"ok": False, "aborted": True, "error": rpc.cancel_reason or "request aborted"}
                 if (attempt + 1 < max_attempts) and (not sent or retryable):
                     continue
                 break
             except (ValueError, RuntimeError, *ftplib.all_errors) as exc:
+                if rpc is not None and rpc.cancel_event.is_set():
+                    cli.close()
+                    return {"ok": False, "aborted": True, "error": rpc.cancel_reason or "request aborted"}
                 return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": str(last_exc)}
     finally:
+        if rpc is not None:
+            with state.mu:
+                if rpc.cli is cli:
+                    rpc.cli = None
+                cancelled = rpc.cancel_event.is_set()
+            if cancelled:
+                cli.close()
         lock.release()
 
 
@@ -296,19 +451,46 @@ def _get_or_attach_serial(state: _State, target: str) -> SerialHub:
         return hub
 
 
-def _handle_rpc(state: _State, req: dict) -> dict:
-    state.last_active = time.monotonic()
+def _handle_rpc(state: _State, req: dict, rpc: _ActiveRpc | None = None) -> dict:
+    with state.mu:
+        state.last_active = time.monotonic()
     action = req.get("action", "")
 
     if action == "status":
         with state.mu:
+            if state.stopping or state.stop_event.is_set():
+                return {"ok": False, "running": False, "stopping": True}
             boards = [f"{h}:{p}" for (h, p) in state.clients.keys()]
             serials = {k: v.status() for k, v in state.serials.items()}
             forwards = {k: v.status() for k, v in state.forwards.items()}
-        return {"ok": True, "pid": os.getpid(), "boards": boards, "serials": serials, "forwards": forwards}
+            active_calls = _active_calls_locked(state)
+        return {
+            "ok": True,
+            "pid": os.getpid(),
+            "boards": boards,
+            "serials": serials,
+            "forwards": forwards,
+            "active_rpcs": len(active_calls),
+            "active_calls": active_calls,
+        }
 
     if action == "stop":
-        state.stop_event.set()
+        force = bool(req.get("force", False))
+        with state.mu:
+            active_calls = _active_calls_locked(state)
+            if active_calls and not force:
+                return {
+                    "ok": False,
+                    "busy": True,
+                    "active_rpcs": len(active_calls),
+                    "active_calls": active_calls,
+                    "error": f"host daemon busy with {len(active_calls)} active RPC(s); retry later or use --force",
+                }
+            state.stopping = True
+            state.stop_event.set()
+        aborted = _request_force_stop(state, "sydb host daemon force-stopped")
+        if force:
+            return {"ok": True, "forced": True, "aborted_rpcs": aborted}
         return {"ok": True}
 
     if action == "forward_add":
@@ -398,45 +580,126 @@ def _handle_rpc(state: _State, req: dict) -> dict:
                 "method": "ping",
                 "kwargs": {},
             },
+            rpc=rpc,
         )
 
     if action == "board_call":
-        return _handle_board_call(state, req)
+        return _handle_board_call(state, req, rpc=rpc)
 
     return {"ok": False, "error": f"unknown action: {action}"}
 
 
-def serve_forever(idle_seconds: int = 3600) -> None:
+def serve_forever(idle_seconds: float = 3600) -> None:
     DAEMON_DIR.mkdir(parents=True, exist_ok=True)
     if SOCK_PATH.exists():
         SOCK_PATH.unlink()
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     state = _State()
+    sig_stopped = False
+    installed_sigs: list[tuple[int, object]] = []
+    if threading.current_thread() is threading.main_thread():
+        def _on_term(_signum, _frame):
+            nonlocal sig_stopped
+            sig_stopped = True
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            installed_sigs.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, _on_term)
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
-            line = self.rfile.readline()
-            if not line:
-                return
+            with state.mu:
+                state.handler_count += 1
+            rpc: _ActiveRpc | None = None
             try:
-                req = json.loads(line.decode("utf-8"))
-                resp = _handle_rpc(state, req)
-            except Exception as exc:
-                resp = {"ok": False, "error": str(exc)}
-            self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
-            self.wfile.flush()
+                line = self.rfile.readline()
+                if not line:
+                    return
+                try:
+                    req = json.loads(line.decode("utf-8"))
+                    action = req.get("action", "") if isinstance(req, dict) else ""
+                    if action not in ("status", "stop"):
+                        with state.mu:
+                            if state.stopping or state.stop_event.is_set():
+                                resp = {"ok": False, "error": "sydb host daemon is stopping"}
+                            else:
+                                state.rpc_seq += 1
+                                host = str(req.get("host", "") or "") if isinstance(req, dict) else ""
+                                method = str(req.get("method", "") or "") if isinstance(req, dict) else ""
+                                rpc = _ActiveRpc(
+                                    state.rpc_seq,
+                                    action,
+                                    host=host,
+                                    method=method,
+                                    peer_sock=self.connection,
+                                )
+                                state.active_rpcs[rpc.rpc_id] = rpc
+                                state.last_active = time.monotonic()
+                                state.rpc_cond.notify_all()
+                                resp = None
+                        if resp is None:
+                            resp = _handle_rpc(state, req, rpc=rpc)
+                    else:
+                        resp = _handle_rpc(state, req)
+                except Exception as exc:
+                    resp = {"ok": False, "error": str(exc)}
+                finally:
+                    if rpc is not None:
+                        with state.mu:
+                            state.active_rpcs.pop(rpc.rpc_id, None)
+                            state.last_active = time.monotonic()
+                            state.rpc_cond.notify_all()
+                try:
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            finally:
+                with state.mu:
+                    state.handler_count -= 1
+                    state.rpc_cond.notify_all()
 
     class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
 
     srv = Server(str(SOCK_PATH), Handler)
-    srv.timeout = 0.5
+    srv.timeout = 0.1
+    my_sock_ino: int | None = None
+    try:
+        my_sock_ino = SOCK_PATH.stat().st_ino
+    except OSError:
+        pass
+    watcher = threading.Thread(target=_watch_active_rpcs, args=(state,), daemon=True)
+    watcher.start()
     try:
         while not state.stop_event.is_set():
-            srv.handle_request()
-            if idle_seconds > 0 and (time.monotonic() - state.last_active) > idle_seconds:
+            if sig_stopped:
+                _request_force_stop(state, "sydb host daemon terminated")
                 break
+            srv.handle_request()
+            if idle_seconds > 0:
+                with state.mu:
+                    idle_expired = (
+                        not state.stopping
+                        and not state.active_rpcs
+                        and (time.monotonic() - state.last_active) > idle_seconds
+                    )
+                    if idle_expired:
+                        state.stopping = True
+                        state.stop_event.set()
+                        state.rpc_cond.notify_all()
+                        break
     finally:
+        srv.server_close()
+        _request_force_stop(state, "sydb host daemon stopping")
+        drain_deadline = time.monotonic() + 2.0
+        with state.mu:
+            while state.handler_count > 0:
+                rem = drain_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                state.rpc_cond.wait(timeout=rem)
+        watcher.join(timeout=1.0)
         with state.mu:
             fwds = list(state.forwards.values())
             state.forwards.clear()
@@ -453,11 +716,18 @@ def serve_forever(idle_seconds: int = 3600) -> None:
             hub.stop()
         for cli in clis:
             cli.close()
-        srv.server_close()
-        if SOCK_PATH.exists():
-            SOCK_PATH.unlink()
-        if PID_PATH.exists():
-            PID_PATH.unlink()
+        try:
+            if my_sock_ino is not None and SOCK_PATH.exists() and SOCK_PATH.stat().st_ino == my_sock_ino:
+                SOCK_PATH.unlink()
+        except OSError:
+            pass
+        try:
+            if PID_PATH.exists() and PID_PATH.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_PATH.unlink()
+        except OSError:
+            pass
+        for sig, prev in installed_sigs:
+            signal.signal(sig, prev)
 
 
 def daemon_call(req: dict, timeout: float = 10.0) -> dict:
@@ -474,7 +744,15 @@ def daemon_call(req: dict, timeout: float = 10.0) -> dict:
             buf.extend(chunk)
             if b"\n" in chunk:
                 break
-        return json.loads(buf.decode("utf-8"))
+        if not buf:
+            raise ConnectionError("sydb host daemon closed connection before responding (hostd stopped or crashed)")
+        if b"\n" not in buf:
+            raise ConnectionError("sydb host daemon closed connection with truncated response")
+        line = bytes(buf).split(b"\n", 1)[0]
+        try:
+            return json.loads(line.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"sydb host daemon returned invalid JSON response: {exc}") from exc
     finally:
         sock.close()
 

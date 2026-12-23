@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。覆盖板卡操作（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、AcoHub 与离线手册检索、C/C++ 移植与平台差异、旧 RealEvo-Stream 工程兼容（rl-*）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索和远端安装。不覆盖 sycc 交叉构建、离线 ELF/ABI 校验、.rlproject 迁移与基于 .sycc/ 的 Armory 打包发布（归 sycc 技能）。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。覆盖板卡操作（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、AcoHub 与离线手册检索、C/C++ 移植与平台差异、旧 RealEvo-Stream 工程兼容（rl-*）、远程 GDB、FAT32 启动盘排查与 Armory 软件包检索和远端安装。不覆盖 sycc 交叉构建（应用/库/.ko 及 Base/klib/BSP）、离线 ELF/ABI 校验、Base 部署清单生成、.rlproject 迁移与基于 .sycc/ 的 Armory 打包发布（归 sycc 技能）。
 ---
 
 # SylixOS
@@ -24,7 +24,7 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 - 操作限于已授权范围。不自行部署、发布、安装 SDK、扫网换板或修改全局配置。
 - 远端超时代表结果未知。先只读检查目标状态再决定是否重试。
 - 区分构建通过、传输完成、目标运行与回归覆盖，如实说明实测范围与未验证项。
-- 应用/库/内核模块交叉编译、离线 ELF/ABI 校验、`.rlproject` 迁移与 `.sycc/` Armory 打包发布优先使用独立的 `sycc` 技能。
+- 应用/库/内核模块及 Base/klib/BSP 交叉构建、离线 ELF/ABI 校验、Base 部署清单生成、.rlproject 迁移与 `.sycc/` Armory 打包发布优先使用独立的 `sycc` 技能（板端同步、运行与调试仍归本技能）。
 
 ## 路径约定
 

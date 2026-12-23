@@ -1,12 +1,14 @@
 # sycc 底层机制与 SylixOS ABI 避坑点
 
-## 工具链物理路径与许可证机制
+## 工具链识别、物理路径与许可证机制
 
-1. **ACOINFO GCC `cc1` 物理实路径 `/compiler/` 强校验**：
-   - ACOINFO 交叉编译器的 `cc1` 启动时会解析 `/proc/<pid>/exe` 的物理路径，要求路径中包含 `/compiler/` 目录段（仅靠软链指向外部目录无法绕过，会直接报 `license invalid`）。
-   - 交叉工具链必须物理安放在 `<root>/compiler/<toolchain-dir>`（如 `/opt/acoinfo/realevo-stream/compiler/aarch64-sylixos-toolchain`）。`sycc doctor` 自动校验全部已发现工具链 `cc1` 的 `canonicalize` 路径，并对一等架构执行零落盘编译探针（`-x c -c - -o /dev/null`）。
-2. **`lcsproxy` SysV SHM `0x348651fe` 与 `senseshield`**：
-   - `cc1` 通过 SysV 共享内存键 `0x348651fe`（可从 `/proc/sysvipc/shm` 核查）向 `lcsproxy` 验证授权；若该 SHM 段缺失，所有交叉编译均会失败，需先排查 `systemctl status lcsproxy`。
+1. **商业版与自建开源版 `cc1` 精准识别**：
+   - `sycc` 扫描目标交叉工具链 `cc1` 二进制中是否包含 `ACOINFO_DOCKER_LICENSE` 标记，据此区分 ACOINFO 商业版（`acoinfo-commercial`）与自建开源版（`open-source`，如自建 GCC 14）。
+2. **ACOINFO 商业版 `cc1` 物理实路径 `/compiler/` 强校验**：
+   - ACOINFO 商业版 `cc1` 启动时会解析 `/proc/<pid>/exe` 的物理路径，要求路径中包含 `/compiler/` 目录段（仅靠软链指向外部目录无法绕过，会直接报 `license invalid`）。
+   - 商业版交叉工具链必须物理安放在 `<root>/compiler/<toolchain-dir>`（如 `/opt/acoinfo/realevo-stream/compiler/aarch64-sylixos-toolchain`）。`sycc doctor` 自动校验已发现商业版 `cc1` 的 `canonicalize` 路径，并对一等架构执行零落盘编译探针（`-x c -c - -o /dev/null`）；**自建开源版 `cc1` 自动豁免 `/compiler/` 路径校验**。
+3. **`lcsproxy` SysV SHM `0x348651fe` 与 `senseshield`**：
+   - 商业版 `cc1` 通过 SysV 共享内存键 `0x348651fe`（可从 `/proc/sysvipc/shm` 核查）向 `lcsproxy` 验证授权；若该 SHM 段缺失，商业版交叉编译均会失败，需先排查 `systemctl status lcsproxy`（纯自建开源工具链环境下无 SHM 时 `sycc doctor` 降级为 `INFO`，不阻断）。
    - 当 `/etc/lcsproxy/lcsproxy.conf` 中配置 `lcs_type = server` 时，授权经远端许可服务器获取，不依赖本地加密狗守护进程 `senseshield` / `virboxlcc`（`/tmp/senselinux_pipe`）；此模式下可安全卸载 `senseshield`，但**绝不可停止 `lcsproxy`**。
 
 ## 底层解耦机制
@@ -23,18 +25,28 @@
 3. **分层依赖投影（`global` / `scoped`）**：
    - `noarch` 多架构包在 `_noarch_raw/` 共享原料缓存，避免跨平台重复下载；按三类布局（标准前缀、`*/install-sylixos/<PLAT>/`、RealEvo 工程快照）按平台投影，支持 `include_subdirs` / `exclude_include_subdirs` 过滤、缺失 `prefix=` 的 `.pc` 重写及 Base 系统库遮蔽检查。
    - `scope = "global"` 进入 wrapper `-isystem`/`-L`/`-Wl,-rpath-link`、`PKG_CONFIG_LIBDIR` 与 `CMAKE_FIND_ROOT_PATH`；`scope = "scoped"` 不进入全局搜索路径，仅导出 `SYCC_DEP_<ALIAS>_{ROOT,INCLUDE_DIR,LIB_DIR}` 给指定 CMake target（用 `find_library`/`find_path` 查找时须加 `NO_CMAKE_FIND_ROOT_PATH`），同时自动纳入 `sycc verify` 与 `sycc package` 符号闭包。
-4. **Multicall Wrapper（`Standard` 与 `BasePassthrough` 双模式）**：
-   - `bin/`：仅包含指向同一 `sycc` 二进制的带目标前缀软链（`<prefix>{gcc,g++,cc,c++,ar,ranlib,nm,strip}`）与行协议 `wrapper.cfg`，不创建无前缀短名并在物化时自动清理旧版遗留短名，避免 `PATH` 劫持 CMake `find_program(NAMES cc gcc clang)` 或宿主机代码生成器。按 `argv[0]` 走零参数解析热路径直接 `execvp`：
-     - 编译期内置驱动 `ccache` 并自动注入 `CCACHE_BASEDIR`（支持跨 worktree 命中），自动跳过 `-v`/`-###`/`-H`、`CMakeScratch/TryCompile-` 与 `CCACHE_DISABLE=1`；归档工具转发 `gcc-ar`/`gcc-ranlib`/`gcc-nm` 支持 slim LTO。
+4. **Multicall Wrapper（`Standard` 与 `BasePassthrough` 双模式）与 Clang / LLD 接管**：
+   - `bin/`：仅包含指向同一 `sycc` 二进制的带目标前缀软链（GCC 模式为 `<prefix>{gcc,g++,cc,c++,ar,ranlib,nm,strip}`，Clang 模式另含 `<prefix>{clang,clang++}`）与行协议 `wrapper.cfg`，不创建无前缀短名并在物化时自动清理旧版遗留短名，避免 `PATH` 劫持 CMake `find_program(NAMES cc gcc clang)` 或宿主机代码生成器。按 `argv[0]` 走零参数解析热路径直接 `execvp`：
+     - 编译期内置驱动 `ccache` 并自动注入 `CCACHE_BASEDIR`（支持跨 worktree 命中），自动跳过 `-v`/`-###`/`-H`、`CMakeScratch/TryCompile-` 与 `CCACHE_DISABLE=1`；归档工具在 GCC 模式转发 `gcc-ar`/`gcc-ranlib`/`gcc-nm`，Clang 模式转发 `llvm-ar`/`llvm-ranlib`/`llvm-nm` 支持 LTO bitcode 归档。
      - **`Standard` 模式**（应用/共享库/内核模块，位于 `.sycc/out/profiles/<plat>-<mode>-<base_profile>-<hash>/`）：链接期接管 App/`.so`/`.ko` 模式转换，原生处理 `-static-libstdc++` / `-static-libgcc` 与 `--as-needed`，在 `-fvisibility=hidden` 下于临时副本中提升 `main` 导出可见性，并拦截 `--hash-style=gnu` 与 `--version-script`。
-     - **`BasePassthrough` 模式**（Base/klib/BSP）：编译期透传上游命令并附加 `ccache`（带 `CCACHE_NOHASHDIR=1`）与 `-fmacro-prefix-map`；链接期直通真实驱动（不注入用户态 `-Wl,-shared`/`-lvpmpdm`/符号 rsp），并自动补齐上游 `library.mk` 漏传的 **multilib 链接标志**（X86_64 补 `-mno-red-zone -fno-short-enums`，ARM64 补 `-ffixed-x18 -fno-short-enums`），消除 `libvpmpdm.so`/`libstdc++.so` 因拾取默认 multilib 导致的 red-zone 或 `x18` 违规；输出为 `libstdc++.so`/`libstdcpp.so` 时自动将 `-lstdc++` 包裹为 `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic`。
-   - `cmake/`：通过 `Platform/SylixOS-Initialize.cmake` 设置 `CMAKE_EFFECTIVE_SYSTEM_NAME="SyccSylixOS"` 与 `CMAKE_USER_MAKE_RULES_OVERRIDE` 绝对路径覆写，免疫系统目录残留 `Platform/SylixOS*.cmake` 的 `CMP0017` 劫持；强制 `CMAKE_SKIP_*RPATH=ON`，导出 `SYCC_{PLATFORM,ARCH,MODE,BASE_ROOT,PROFILE}` 与 `SYCC_DEP_*`（兼容 CMake 3.31 与 4.3+）。
-   - `env.sh`：供 Autotools / Make / GYP 使用，导出工具路径、`PKG_CONFIG_LIBDIR`、`SYCC_*` 与 `SYCC_DEP_*`，不污染 `CFLAGS`/`LDFLAGS` 或宿主 `BUILD_CC`/`CC_FOR_BUILD`。
-5. **`libstdc++.so` 防自引用空壳与 `symbol.{c,h,ld}` 一致性校验**：
+     - **Clang 交叉编译前端（11 架构）与 LLD 链接接管**：
+       - 覆盖 ARM64、X86_64、x86、ARM32、RISC-V 64/32、LoongArch64、MIPS32/64、PowerPC 32、SPARC 32 共 11 个架构（`csky`/`sw64` 上游 LLVM 无后端，直接报错），自动复用同架构回退解析出的 GCC 工具链 sysroot（头文件、`libstdc++`、CRT、`libgcc`）。
+       - 编译期对用户态自动注入 `-femulated-tls`（LoongArch64 除外，匹配 SylixOS `libstdc++` emutls 运行时）与 `-nostdlibinc`（隔离宿主头文件与 GCC `include`/`include-fixed`）；按目标映射 LLVM triple（如 MIPS32/64 -> `mipsel`/`mips64el`，PowerPC -> `powerpc`）。
+       - 链接期由 wrapper 直接接管：`--linker auto`（默认）常规目标文件直调交叉 GNU `ld`，完整保留 `app_symbols.rsp`/`so_symbols.rsp` 符号校验；检测到 `-flto`/`-flto=thin` / LLVM bitcode 输入或显式 `--linker lld` 时切换 `ld.lld`，自动注入 SylixOS 安全链接标志 `--hash-style=sysv`、`--pack-dyn-relocs=none`、`--apply-dynamic-relocs`、`--no-rosegment`、`-z norelro`、`--no-gnu-unique`、大页架构 `-z max-page-size=<size>`，LTO 时追加 `-mllvm -emulated-tls`，并在 profile 目录物化 `crtend0.o` 提供 `.ctors`/`.dtors` 的 0 终结符，防止 LLD 产物在真机 `_init()` 遍历构造函数表越界触发 `SIGILL`。
+     - **`BasePassthrough` 模式**（Base/klib/BSP，仅支持原版 ACOINFO GCC）：编译期透传上游命令并附加 `ccache`（带 `CCACHE_NOHASHDIR=1`）与 `-fmacro-prefix-map`；链接期直通真实驱动（不注入用户态 `-Wl,-shared`/`-lvpmpdm`/符号 rsp），并自动补齐上游 `library.mk` 漏传的 **multilib 链接标志**（X86_64 补 `-mno-red-zone -fno-short-enums`，ARM64 补 `-ffixed-x18 -fno-short-enums`），消除 `libvpmpdm.so`/`libstdc++.so` 因拾取默认 multilib 导致的 red-zone 或 `x18` 违规；输出为 `libstdc++.so`/`libstdcpp.so` 时自动将 `-lstdc++` 包裹为 `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic`。
+   - `cmake/`：通过 `Platform/SylixOS-Initialize.cmake` 设置 `CMAKE_EFFECTIVE_SYSTEM_NAME="SyccSylixOS"` 与 `CMAKE_USER_MAKE_RULES_OVERRIDE` 绝对路径覆写，免疫系统目录残留 `Platform/SylixOS*.cmake` 的 `CMP0017` 劫持；Clang 模式下自动提供 `Platform/SyccSylixOS-Clang.cmake` 与 `SyccSylixOS-Clang-{C,CXX,ASM}.cmake`；强制 `CMAKE_SKIP_*RPATH=ON`，导出 `SYCC_{PLATFORM,ARCH,MODE,BASE_ROOT,PROFILE}` 与 `SYCC_DEP_*`（兼容 CMake 3.31 与 4.3+）。
+   - `env.sh`：供 Autotools / Make / GYP 使用，导出工具路径、`PKG_CONFIG_LIBDIR`、`SYCC_*`（含 `SYCC_COMPILER`/`SYCC_LINKER`/`SYCC_TOOLCHAIN_SOURCE`）与 `SYCC_DEP_*`，不污染 `CFLAGS`/`LDFLAGS` 或宿主 `BUILD_CC`/`CC_FOR_BUILD`。
+5. **多工具链槽位、架构级自动回退、防混编与内核隔离**：
+   - **默认自动回退 vs 显式锁定**：未显式指定工具链时按 `~/.config/sycc/config.toml` 的 `toolchain_order` 顺序解析，未覆盖目标架构或缺少必需二进制的半成品槽位自动回退到后续槽位直至原版 `acoinfo`；通过 `--toolchain <name>`、`SYCC_TOOLCHAIN` 或工程 `toolchain`（仅逻辑名）显式指定槽位时，目标架构缺失或槽位不完整直接报错，不做静默降级。
+   - **Clang 共享 sysroot**：Clang 模式复用同一套架构回退解析出的 GCC sysroot，例如 ARM64 下 `toolchain_order = ["gcc14", "acoinfo"]` 时 Clang 自动使用 GCC 14 的 C++20/23 头文件与运行库。
+   - **防混编指纹隔离**：Profile 内容哈希、CMake 配置指纹（`.sycc-config.sha256`）与 staging 缓存键均纳入真实 `gcc` 规范路径、GCC 版本与工具链槽位信息，切换编译器或 GCC 10 ↔ GCC 14 自动隔离与重配，避免跨工具链混编。
+   - **`base`/`klib`/`bsp` 内核隔离**：三类内核工程强锁 `KernelLegacyOnly` 策略，自动忽略本机 `UserConfig` 的 `compiler` 与 `toolchain_order`，固定走原版 ACOINFO GCC；若在 CLI、环境变量或工程配置中显式指定 Clang 或自定义工具链槽位，直接报错拦截。
+   - **GCC 主版本高于 Base `libstdc++.so` 预警**：当解析出的工具链 GCC 主版本高于目标 Base `libstdc++.so` 的 GCC 主版本且未传入 `-static-libstdc++` 时，输出明确告警，提示在旧 Base 上动态链接 C++20/23 或 `_GLIBCXX_ASSERTIONS` 可能缺少板端运行时符号。
+6. **`libstdc++.so` 防自引用空壳与 `symbol.{c,h,ld}` 一致性校验**：
    - 上游 `libstdc++.mk` 若未预删输出目录中的旧 `libstdc++.so` 且未强制静态拾取 `libstdc++.a`，重编时会链接自身产出 `DT_NEEDED: libstdc++.so`、导出符号 `<= 20` 的空壳。`sycc base build` 在 staging 中修补 `libstdc++.mk`（预删旧 `libstdc++.so`/`libstdcpp.so` 并静态拾取 `libstdc++.a`），配合 `BasePassthrough` 链接重写彻底防自引用。
-   - `base build` 后置体检与 `base inspect` 强检 `libstdc++.so` 非自引用且必须导出 `__emutls_v._ZSt11__once_call`（ACOINFO GCC `<mutex>` emutls ABI 必需，缺失报 `missing-libstdcxx-emutls` Error），同时检查 `symbol.c` 无重复项、`symbol.h` `SYM_TABLE_SIZE` 匹配及 `symbol.ld` 覆盖全部 `symbol.c` 导出。
-6. **`sycc verify` 6 大检查域与 `--base-self-check` 规则**：
-   - 6 大检查域：`elf-format`（含 SysV `DT_HASH`、`main` 导出与 PLT/动态重定位 `R_*_NONE` 拦截：`plt-reloc-none` 对 `.rela.plt`/`.rel.plt` 中任意 `R_*_NONE` 无条件 `FAIL`，`dyn-reloc-none` 仅在 `DF_1_PIE` 下拦截 `.rela.dyn`/`.rel.dyn` 坍塌空槽，非 PIE `-shared` 产物中的 MIPS 索引 0 ABI 哨兵与 C-SKY/PowerPC 等 BFD ld 预分配空槽合法放行）、`host-pollution`、`no-symver`、`symbols`（含 `.so` 隐式 `libvpmpdm.so` 池、`global` + `scoped` 依赖传递闭包与未加载 `.ko` 精准归因）、`x86_64-abi`（零 red-zone + 64-bit `long double` + FPU ABI）、`arm64-abi`（LP64 + `x18` 保留寄存器扫描，stripped 产物精准豁免 `.text` 无入边内嵌 ASCII 串且保留 FDE 外零漏报 + FPU ABI）。
+   - `base build` 后置体检与 `base inspect` 强检 `libstdc++.so` 非自引用且必须导出 `__emutls_v._ZSt11__once_call`（ACOINFO GCC `<mutex>` emutls ABI 必需，缺失报 `missing-libstdcxx-emutls` Error），同时探测并输出 `libstdc++.so` 的 GCC 主版本，并检查 `symbol.c` 无重复项、`symbol.h` `SYM_TABLE_SIZE` 匹配及 `symbol.ld` 覆盖全部 `symbol.c` 导出。
+7. **`sycc verify` 6 大检查域与 `--base-self-check` 规则**：
+   - 6 大检查域：`elf-format`（含 SysV `DT_HASH`、`main` 导出与 PLT/动态重定位 `R_*_NONE` 拦截：`plt-reloc-none` 对 `.rela.plt`/`.rel.plt` 中任意 `R_*_NONE` 无条件 `FAIL`，`dyn-reloc-none` 仅在 `DF_1_PIE` 下拦截 `.rela.dyn`/`.rel.dyn` 坍塌空槽，非 PIE `-shared` 产物中的 MIPS 索引 0 ABI 哨兵与 C-SKY/PowerPC 等 BFD ld 预分配空槽合法放行）、`host-pollution`（`host-compiler-comment` 豁免多目标交叉编译的宿主机 Clang/LLD `.comment`，继续拦截带宿主 Linux triple 的 Clang/LLD `.comment` 与所有宿主机 GCC `.comment`）、`no-symver`、`symbols`（含 `.so` 隐式 `libvpmpdm.so` 池、`global` + `scoped` 依赖传递闭包与未加载 `.ko` 精准归因）、`x86_64-abi`（零 red-zone + 64-bit `long double` + FPU ABI）、`arm64-abi`（LP64 + `x18` 保留寄存器扫描，stripped 产物精准豁免 `.text` 无入边内嵌 ASCII 串且保留 FDE 外零漏报 + FPU ABI）。
    - `--base-self-check`（专用于 Base 系统库自检，`base build` 后自动对 `libvpmpdm.so`/`libstdc++.so`/`libcextern.so` 执行）：
      - **绝不豁免硬性 ABI 与格式违规**：X86_64 `redzone-*`（`redzone-direct-rsp`/`redzone-rbp-oob`/`redzone-indirect-lea`）始终 `FAIL`；ARM64 强制开启 `x18` 扫描且严重度固定为 `FAIL`（覆盖 `--x18 warn|off`）；`elf-format`/`host-pollution`/`no-symver` 与自引用空壳均不豁免。
      - **仅在严格前置条件下将 3 类已知 Base 基线项记为 `INFO`**：
@@ -46,7 +58,8 @@
 
 - **编译宏边界**：全架构编译期强制注入 `-fsigned-char -fno-short-enums`，绝不私自注入 `_GNU_SOURCE` 或 `LWIP_POSIX_SOCKETS_IO_NAMES=0`，需要时由项目配置显式传入。
 - **App 与 `.so` 链接差异**：用户态 App 必须保持 `-Wl,-shared -fPIC -shared`（严禁切 `-pie`，否则内核直供符号会坍塌为 `R_*_NONE` 导致实板 `SIGILL`）、链接 `libvpmpdm.so` 且 `.dynsym` 导出 `main`；上游开启 `-fvisibility=hidden` 时，`sycc` wrapper 会在临时副本中自动提升 `main` 可见性（不修改原 `.o`，脱离 `sycc` 手工构建时需为 `main` 标注 `__attribute__((visibility("default")))`）；共享库 `.so` 严禁链接 `libvpmpdm.so`。
-- **静态 C++ 运行时**：`-static-libstdc++` / `-static-libgcc`（CLI 或 profile `ldflags`）由 wrapper 原生接管，按 `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -ldsohandle -lcextern`（及静态 `libgcc`）顺序闭合符号，并在默认系统库链接段启用 `--as-needed`（App 的 `-lvpmpdm` 保持 `--no-as-needed`）避免冗余 `DT_NEEDED`。x86-64 下对已 strip 且静态链接 `libstdc++` 的产物做 80-bit `long double` 扫描可能降级为告警，应在 strip 前运行 `sycc verify`（`sycc package` 已自动覆盖 strip 前/后检查）。
+- **静态 C++ 运行时与 GCC 14 兼容旧 Base**：`-static-libstdc++` / `-static-libgcc`（CLI 或 profile `ldflags`）由 wrapper 原生接管，按 `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -ldsohandle -lcextern`（及静态 `libgcc`）顺序闭合符号，并在默认系统库链接段启用 `--as-needed`（App 的 `-lvpmpdm` 保持 `--no-as-needed`）避免冗余 `DT_NEEDED`。当工具链 GCC 主版本高于板端 Base `libstdc++.so`（如 GCC 14 搭配 GCC 10 Base）且使用 C++20/23 特性时，为目标添加 `-static-libstdc++` 避免板端缺符号，同时避免同一进程内混用静态与动态 `libstdc++`。x86-64 下对已 strip 且静态链接 `libstdc++` 的产物做 80-bit `long double` 扫描可能降级为告警，应在 strip 前运行 `sycc verify`（`sycc package` 已自动覆盖 strip 前/后检查）。
+- **Clang 与 LLD 链接避坑**：`csky`/`sw64` 上游 LLVM 不支持，必须使用 GCC；`base`/`klib`/`bsp` 严禁切 Clang 或自定义 GCC 槽位。Clang 下启用 `-flto`/`-flto=thin` 或 `--linker lld` 时务必通过 `sycc` wrapper 链接，切勿手工移除 `--apply-dynamic-relocs`/`--no-rosegment`/`-z norelro`/`--pack-dyn-relocs=none`/`-mllvm -emulated-tls` 或跳过 `crtend0.o`，否则真机动态加载或 `_init()` 阶段易触发崩溃或 `SIGILL`。
 - **禁止叠加外层 `ccache`**：wrapper 已内置驱动 `ccache` 并自动注入 `CCACHE_BASEDIR` 支持跨 worktree 命中，同时自动跳过探针与 `CMakeScratch/TryCompile-`；不要在 CMake 或环境中额外叠加 `CMAKE_C_COMPILER_LAUNCHER=ccache` / `CMAKE_CXX_COMPILER_LAUNCHER=ccache`，否则外层看不到 wrapper 展开后的 ABI/Base 标志，易造成跨 Base 陈旧误命中并因 `CCACHE_DISABLE=1` 迫使内层跳过。
 - **同名头依赖冲突隔离**：同时引入 OpenSSL / BoringSSL 等存在同名头文件的依赖时，将局部依赖设为 `scope = "scoped"`（或 `[deps.scoped_prefixes]`），在对应 CMake target 中引用 `SYCC_DEP_<ALIAS>_{ROOT,INCLUDE_DIR,LIB_DIR}`（调用 `find_library`/`find_path` 时须加 `NO_CMAKE_FIND_ROOT_PATH`），避免全局 `-isystem` 污染且自动保留 `verify`/`package` 符号闭包。
 - **禁止 GNU 哈希与符号版本**：SylixOS 加载器仅支持 SysV `DT_HASH`，不支持 `--hash-style=gnu` 与 GNU `--version-script` 命名版本；wrapper 默认拦截，`verify` 的 `no-symver` 域二次核查。

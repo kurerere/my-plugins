@@ -2,13 +2,26 @@
 
 ## 本机配置
 
-本机配置 `~/.config/sycc/config.toml` 集中管理 `default_base`、`default_device`、`compiler_root`、`extra_compiler_roots`、`cache_dir`、`ccache`、`ccache_bin`、`armory_bin`、`[bases]` 别名、`[devices.<name>]` 开发板 FTP 连接参数与 `[dep_prefixes.<alias>]` 架构路径映射，避免在代码仓写死宿主机路径（`sycc base register` 与 `sycc device add/rm` 可原子写入，不生成 `.bak`；旧配置文件中的历史 `transport`/`sydb_*` 键会被静默忽略并在下次写回时自动清理）：
+本机配置 `~/.config/sycc/config.toml` 集中管理 `default_base`、`default_device`、`compiler_root`、`extra_compiler_roots`、`toolchain_order`、`[toolchains.<name>]`、`compiler`、`linker`、`clang_bin`、`clangxx_bin`、`lld_bin`、`cache_dir`、`ccache`、`ccache_bin`、`armory_bin`、`[bases]` 别名、`[devices.<name>]` 开发板 FTP 连接参数与 `[dep_prefixes.<alias>]` 架构路径映射，避免在代码仓写死宿主机路径（`sycc base register` 与 `sycc device add/rm` 可原子写入，不生成 `.bak`；旧配置文件中的历史 `transport`/`sydb_*` 键会被静默忽略并在下次写回时自动清理）：
 
 ```toml
 default_base = "lts365"
 default_device = "pi5"
 compiler_root = "/opt/acoinfo/realevo-stream/compiler"
+toolchain_order = ["gcc14", "acoinfo"]
 ccache = "auto"
+compiler = "gcc"               # 可选：gcc（默认）| clang
+linker = "auto"                # 可选：auto（默认）| gnu | lld
+clang_bin = "/usr/bin/clang"   # 可选：省略时按 SYCC_CLANG_BIN > PATH 自动发现
+clangxx_bin = "/usr/bin/clang++"
+lld_bin = "/usr/bin/ld.lld"
+
+[toolchains.gcc14]
+root = "/path/to/sylixos-toolchain/out"
+dir_suffix = "-gcc14"          # 拼出 <root>/<toolchain_dir><dir_suffix>/bin
+
+[toolchains.gcc14.arch_dirs]   # 按平台名 / Armory 架构 / 架构简写 / "default" 精确映射
+ARM64_GENERIC = "/path/to/aarch64-sylixos-toolchain-gcc14"
 
 [bases]
 lts365 = "/path/to/base-lts365"
@@ -22,6 +35,10 @@ platform = "ARM64_GENERIC"
 ARM64_GENERIC = "/path/to/vsoa-arm64"
 X86_64 = "/path/to/vsoa-x86_64"
 ```
+
+- `toolchain_order` 与 `[toolchains.<name>]` 均为可选项：`acoinfo` 是内置保留槽位名，指向 `compiler_root` / `extra_compiler_roots` / `PATH` 中的原版 ACOINFO GCC；自定义槽位通过 `root` + `dir_suffix` 或 `arch_dirs` 定位工具链，按架构未覆盖或槽位残缺时自动回退后续槽位直至 `acoinfo`。
+- `clang_bin` / `clangxx_bin` / `lld_bin` 省略时按 `SYCC_CLANG_BIN > PATH` 自动发现，并经 `clang -print-prog-name` 与同目录探查 `clang++`、`ld.lld`、`llvm-ar`、`llvm-ranlib`、`llvm-nm`。
+- `compiler` 与 `toolchain_order` 在 `base` / `klib` / `bsp` 工程中自动忽略，内核工程固定使用原版 ACOINFO GCC。
 
 ## 工程配置（`.sycc/config.toml`）
 
@@ -42,6 +59,9 @@ default_profile = "dev"
 out_dir = ".sycc/out"
 install_prefix = "/apps/demo-app"   # 单一真相源：联动 install、package 与 deploy 默认板端路径
 strip = false
+compiler = "gcc"                    # 可选：gcc | clang
+linker = "auto"                     # 可选：auto | gnu | lld
+toolchain = "gcc14"                 # 可选：仅允许逻辑槽位名（禁路径分隔符与绝对路径）
 
 [deploy]
 # 可选：dest = "/tmp/demo"、include = [...]、exclude = ["*.debug"]、files = [{ src = "...", dst = "/...", mode = "0755" }]
@@ -76,6 +96,9 @@ prefixes = ["gtest"]
 base_profile = "release"
 cmake_build_type = "Release"
 strip = true
+compiler = "clang"                  # 支持 inherits 继承与按 profile 覆写
+linker = "auto"
+toolchain = "gcc14"
 [profiles.prod.cmake_defines]
 USE_LTO = "ON"
 
@@ -86,7 +109,7 @@ profile = "prod"             # 显式绑定打包与校验所用的命名 profil
 include = ["apps/demo/demo-app"]
 ```
 
-- 命名 profile 还支持 `cmake_args`、`cflags`/`cxxflags`/`ldflags` 与 `env`；`inherits` 链按父到子合并（检测循环继承）。
+- 命名 profile 还支持 `compiler`、`linker`、`toolchain`、`cmake_args`、`cflags`/`cxxflags`/`ldflags` 与 `env`；`inherits` 链按父到子合并（检测循环继承）。`base` / `klib` / `bsp` 工程严禁在 `[build]` 或 `[profiles.<name>]` 中配置 `compiler = "clang"` 或 `toolchain`（配置校验直接拒绝）。
 - `scoped` 依赖导出变量名为 `SYCC_DEP_<ALIAS>_{ROOT,INCLUDE_DIR,LIB_DIR}`（`<ALIAS>` 取 `alias` 或包名去 `@scope/` 与 `-devel` 后转大写下划线）。
 - 未定义命名 profile 且仅用内置 `release|debug` 时，产物位于 `.sycc/out/{build,install}/<profile_name>/`。
 
@@ -207,7 +230,9 @@ TARGET_BOARD = "{board}"
 
 ## 核心子命令
 
-应用/库/内核模块构建与环境类命令（`build`、`env`、`compile-db`、`cmake`、`run`）共用 profile 选项：`--platform <plat>`（别名 `--arch`，支持 `arm64`/`x64` 简写或 `sycc targets` 标准名）、`--base <base>`、`--profile <name>`（内置 `release|debug` 或命名 `[profiles.<name>]`）、`--mode user|ko`、`--dep-prefix <dir|alias>`（可重复）、`--allow-ko <ko>`（可重复）、`--out-dir <dir>`、`--no-ccache`。
+应用/库/内核模块构建与环境类命令（`build`、`env`、`compile-db`、`cmake`、`run`）共用 profile 选项：`--platform <plat>`（别名 `--arch`，支持 `arm64`/`x64` 简写或 `sycc targets` 标准名）、`--base <base>`、`--profile <name>`（内置 `release|debug` 或命名 `[profiles.<name>]`）、`--mode user|ko`、`--compiler gcc|clang`、`--linker auto|gnu|lld`、`--toolchain <name>`（仅逻辑名）、`--dep-prefix <dir|alias>`（可重复）、`--allow-ko <ko>`（可重复）、`--out-dir <dir>`、`--no-ccache`。
+
+参数优先级：`CLI（--compiler / --linker / --toolchain / --base 等）> 环境变量（SYCC_BASE / SYCC_COMPILER / SYCC_LINKER / SYCC_TOOLCHAIN 等）> [profiles.<name>] > [build] / .sycc/config.toml > ~/.config/sycc/config.toml > 默认`。
 
 ### 环境体检与平台查询
 
@@ -216,7 +241,11 @@ sycc doctor [--json]
 sycc targets [--all] [--json]
 ```
 
-- `doctor` 检查 13 套交叉工具链、`cc1` 物理实路径 `/compiler/` 规则、`lcsproxy` SysV SHM `0x348651fe` 与 `/etc/lcsproxy/lcsproxy.conf`（`lcs_type=server` 且检测到 `senseshield`/`virboxlcc` 时记 `INFO` 提示可安全卸载）、一等架构零落盘 `cc1` 探针（`-x c -c - -o /dev/null`）、`armory`（探测 `--json`/`--no-input`/`--dry-run` 能力）、`ccache`、CMake 版本与系统目录 `SylixOS*.cmake` 补丁残留、`dtc`、`strace` 以及本机 `[bases]` 和当前工程 `.sycc/config.toml`。
+- `doctor` 检查：
+  - 13 套交叉工具链（按 `toolchain_order` 展示生效版本、来源槽位、`origin` 与架构级回退状态），配置 `toolchain_order` 时额外运行 `toolchain-legacy` 核验 `base`/`klib`/`bsp` 所需原版 ACOINFO GCC 是否可用；
+  - 通过扫描 `cc1` 二进制中的 `ACOINFO_DOCKER_LICENSE` 精准区分商业版与自建开源版：仅对商业版强检物理实路径 `/compiler/` 与 `lcsproxy` SysV SHM `0x348651fe`（`lcs_type=server` 且检测到 `senseshield`/`virboxlcc` 时记 `INFO` 提示可安全卸载）；自建开源版豁免 `/compiler/` 路径校验，纯开源环境无 SHM 降级为 `INFO`；
+  - 一等架构零落盘 `cc1` 探针（`-x c -c - -o /dev/null`）；宿主机 `clang`、`ld.lld`、`llvm-ar`/`llvm-ranlib`/`llvm-nm` 与 ARM64/X86_64 Clang 零落盘交叉编译探针；
+  - `armory`（探测 `--json`/`--no-input`/`--dry-run` 能力）、`ccache`、CMake 版本与系统目录 `SylixOS*.cmake` 补丁残留、`dtc`、`strace` 以及本机 `[bases]` 和当前工程 `.sycc/config.toml`。
 - `targets` 默认列出各架构代表平台（`ARM64_GENERIC` 与 `X86_64` 为一等平台），`--all` 展开全部 64 条标准平台及 Armory 架构名映射。
 
 ### Base 隔离构建、管理与部署清单
@@ -238,7 +267,7 @@ sycc base deploy-list <base> [--platform <plat>|--arch <arch>] [--profile <name>
 - `base build`：只读消费源 Base，在隔离 staging 内自动归一化 CRLF 并修补 `gcc.mk`/`mktemp/libsylixos.mk`/`makesymbol.sh`/`libstdc++.mk`，按组件及中间件 DAG 并发构建，输出规范多平台布局（`--legacy-single-layout` 回退单平台）、`.sycc-base.json`、`.sycc-abi.json` 及部署视图（`--skip-deploy` 跳过）；默认运行构建后健康检查与 `--base-self-check`（`--skip-verify` 跳过）；`--set-default` 需配 `--register` 或 `base_build.register_alias`。
 - `base register`：校验 Base 并原子更新 `~/.config/sycc/config.toml`（不产生 `.bak`）。
 - `base unpack`：安全解压离线 Base 压缩包（拦截路径穿越），默认将 `.mk`/`.sh` 的 CRLF 归一化为 LF，可选注册别名（`--default` 需配 `--register`）。
-- `base inspect` / `base diff`：核查布局、`cpu_type`、`arm64_page_shift`、`container_en`、`has_libsylixos_a`、`libstdc++.so` emutls（`__emutls_v._ZSt11__once_call`）、`symbol.{c,h,ld}` 一致性、`abi_hash` 与跨版本符号差集。
+- `base inspect` / `base diff`：核查布局、`cpu_type`、`arm64_page_shift`、`container_en`、`has_libsylixos_a`、`libstdc++.so` emutls（`__emutls_v._ZSt11__once_call`）与 GCC 主版本、`symbol.{c,h,ld}` 一致性、`abi_hash` 与跨版本符号差集。
 - `base deploy-list`：读取并筛选 `deploy-manifest.json`（`--platform` 与 `--arch` 互斥）；默认隐藏未映射项，传 `--include-unmapped` 一并展示，同时输出 `unmapped_warnings`。
 
 ### 板端运行态部署视图（`deploy/` + `deploy-manifest.json`）
@@ -277,15 +306,15 @@ sycc bsp verify [out_dir] [--manifest <path>] [--base <base>] [--arch|--platform
 
 ```bash
 sycc create <name> [--lang cpp|c] [--kind app|lib|ko|mixed|base|klib|bsp] \
-  [--platform <plat>...] [--install-prefix <path>] [--base <alias>] [--dir <path>] [--force]
+  [--platform <plat>...] [--compiler gcc|clang] [--install-prefix <path>] [--base <alias>] [--dir <path>] [--force]
 sycc init [--name <name>] [--kind app|lib|ko|mixed|base|klib|bsp] \
-  [--build-system cmake|autotools|make|gyp|custom] [--platform <plat>...] \
+  [--build-system cmake|autotools|make|gyp|custom] [--platform <plat>...] [--compiler gcc|clang] \
   [--install-prefix <path>] [--base <alias>] [--force] [--no-migrate] [--remove-legacy]
 sycc migrate [--dir <path>] [--force] [--remove-legacy] [--json]
 ```
 
-- `create` 生成开箱即编的最小工程（`CMakeLists.txt`、`src/`、`.sycc/` 与 `.gitignore`），`app` 默认 `install_prefix = "/apps/<slug>"`、`ko` 默认 `"/lib/modules"` 且 `strip = false`、`lib` 默认 `"/usr/local"`，`[[armory]]` 省略 `include` 时自动复用 `[build].install_prefix`。
-- `init` 在当前目录生成 `.sycc/{.gitignore,config.toml,SYLIXOS.md}`（`app`/`lib`/`ko`/`mixed` 同时生成 `ARMORY_README.md`；`base`/`klib`/`bsp` 不生成），`--platform`（别名 `--arch`）支持重复传参或逗号分隔；检测到 `.rlproject/`、`.armoryrc.json` 或 `armory.json`（且 `--kind` 非 `base`/`klib`/`bsp`）时自动执行迁移并叠加 CLI 覆写参数，解析 `CMakeLists.txt` 的 `install(TARGETS/FILES ... DESTINATION ...)` 推断精确 `[[armory]].include`；传 `--no-migrate` 跳过自动迁移，`--remove-legacy` 迁移后清理旧元数据。
+- `create` 生成开箱即编的最小工程（`CMakeLists.txt`、`src/`、`.sycc/` 与 `.gitignore`），`app` 默认 `install_prefix = "/apps/<slug>"`、`ko` 默认 `"/lib/modules"` 且 `strip = false`、`lib` 默认 `"/usr/local"`，`[[armory]]` 省略 `include` 时自动复用 `[build].install_prefix`；仅在显式传 `--compiler` 时写入 `[build].compiler`（`base`/`klib`/`bsp` 拒绝 `--compiler clang`）。
+- `init` 在当前目录生成 `.sycc/{.gitignore,config.toml,SYLIXOS.md}`（`app`/`lib`/`ko`/`mixed` 同时生成 `ARMORY_README.md`；`base`/`klib`/`bsp` 不生成），`--platform`（别名 `--arch`）支持重复传参或逗号分隔，`--compiler` 行为同 `create`；检测到 `.rlproject/`、`.armoryrc.json` 或 `armory.json`（且 `--kind` 非 `base`/`klib`/`bsp`）时自动执行迁移并叠加 CLI 覆写参数，解析 `CMakeLists.txt` 的 `install(TARGETS/FILES ... DESTINATION ...)` 推断精确 `[[armory]].include`；传 `--no-migrate` 跳过自动迁移，`--remove-legacy` 迁移后清理旧元数据。
 - `migrate` 从 `.rlproject/` 与 `.armoryrc.json` / `armory.json` 迁移至 `.sycc/`，默认保留旧文件；构建与校验通过后再按需传 `--remove-legacy` 清理。
 
 ### 设备管理与产物部署
@@ -321,11 +350,11 @@ sycc cmake [profile 选项] [--cmake-bin <path>] [--policy-min <ver>] [--build-d
 sycc run [profile 选项] -- <命令>...
 ```
 
-- `build` 按 `[project].kind`（`base`/`klib`/`bsp`）与 `build_system`（`cmake`/`make`/`autotools`/`custom`）统一分发，支持 `--platform`（`--arch` 别名）与 `--all-targets`（遍历 `targets.supported`，未配置时回退 `targets.default`）；`--deploy` 与 `--all-targets`/`--no-install` 互斥。CMake 路径单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256`）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（`ko` 模式自动禁用 `--strip`）。
-- `env`：`--shell` 输出可直接 `eval` 的 `env.sh`；`--explain` 打印工具链、头/库目录、`scoped` 依赖变量与符号 rsp 展开结果；`--clang-args` 导出目标架构的 Clang 兼容编译参数（默认 C++，`--c` 切 C；默认 `extra-args`，`--json` 时默认 `json`），自动过滤 GCC 专有标志，可用于 `clang-tidy` 或生成 `.clangd`（`--format clangd`）。
-- `compile-db` 展开 `compile_commands.json`（默认当前 profile 的 `<build_dir>/compile_commands.json`，未传 `--output` 或传 `--in-place` 时原地原子写回，幂等且跳过已展开条目与汇编文件），把 wrapper 隐藏的 `--target`/`-DSYLIXOS`/ABI 标志/头路径写入条目并过滤 Clang 不兼容标志。
-- `cmake` 配置阶段自动注入自包含 `toolchain.cmake`、`CMAKE_BUILD_TYPE` 及当前 profile 的 `cmake_defines`/`cmake_args`；传入 `--build` / `--install` 时直接透传（目标根前缀自动补 `DESTDIR`）。CMake 4.x 下旧上游工程可传 `--policy-min 3.5`。
-- `make`/`autotools`/`custom` 构建与 `sycc run` 统一在隔离交叉环境下执行：导出带目标前缀的 `CC/CXX/AR/RANLIB/NM/STRIP`、`PKG_CONFIG_LIBDIR`、`SYCC_*`/`SYCC_DEP_*` 并清除 `PKG_CONFIG_PATH`，同时保留宿主 `BUILD_CC`/`CC_FOR_BUILD` 与 `BUILD_CXX`/`CXX_FOR_BUILD`；前置到 `PATH` 的 `bin_dir` 仅含带前缀工具名，不遮蔽宿主 `cc`/`gcc`。
+- `build` 按 `[project].kind`（`base`/`klib`/`bsp`）与 `build_system`（`cmake`/`make`/`autotools`/`custom`）统一分发，支持 `--platform`（`--arch` 别名）与 `--all-targets`（遍历 `targets.supported`，未配置时回退 `targets.default`）；`--deploy` 与 `--all-targets`/`--no-install` 互斥。`base`/`klib`/`bsp` 工程自动忽略全局 `compiler`/`toolchain_order` 固定走原版 ACOINFO GCC，显式传入 `--compiler clang`、`--toolchain`、`SYCC_TOOLCHAIN` 或在工程配置写入时直接报错。CMake 路径单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256`，含 `compiler`/`linker`/真实 `gcc` 规范路径与 GCC 版本，切换编译器或 GCC 10 ↔ GCC 14 自动触发重配）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（`ko` 模式自动禁用 `--strip`）。
+- `env`：`--shell` 输出可直接 `eval` 的 `env.sh`（含 `SYCC_COMPILER`/`SYCC_LINKER`/`SYCC_TOOLCHAIN_SOURCE`）；`--explain` 打印生效工具链槽位、GCC 版本、`origin`、回退来源、Base `libstdc++` GCC 主版本、头/库目录、`scoped` 依赖变量与符号 rsp 展开结果（Clang 模式同时展示 target triple、真实 Clang/LD/LLD 与 CRT startfiles/endfiles）；`--clang-args` 导出目标架构的 Clang 兼容编译参数（默认 C++，`--c` 切 C；默认 `extra-args`，`--json` 时默认 `json`），自动过滤 GCC 专有标志，可用于 `clang-tidy` 或生成 `.clangd`（`--format clangd`）。
+- `compile-db` 展开 `compile_commands.json`（默认当前 profile 的 `<build_dir>/compile_commands.json`，未传 `--output` 或传 `--in-place` 时原地原子写回，幂等且跳过已展开条目与汇编文件），把 GCC/Clang wrapper 隐藏的 `--target`/`-DSYLIXOS`/ABI 标志/头路径写入条目并过滤 Clang 不兼容标志。
+- `cmake` 配置阶段自动注入自包含 `toolchain.cmake`（继承 `--compiler`/`--linker`/`--toolchain`，Clang 模式加载内置 `Platform/SyccSylixOS-Clang*.cmake`）、`CMAKE_BUILD_TYPE` 及当前 profile 的 `cmake_defines`/`cmake_args`；传入 `--build` / `--install` 时直接透传（目标根前缀自动补 `DESTDIR`）。CMake 4.x 下旧上游工程可传 `--policy-min 3.5`。
+- `make`/`autotools`/`custom` 构建与 `sycc run` 统一在隔离交叉环境下执行：导出带目标前缀的 `CC/CXX/AR/RANLIB/NM/STRIP`（Clang 模式 `CC`/`CXX` 指向 `<prefix>clang`/`<prefix>clang++`）、`PKG_CONFIG_LIBDIR`、`SYCC_*`/`SYCC_DEP_*` 并清除 `PKG_CONFIG_PATH`，同时保留宿主 `BUILD_CC`/`CC_FOR_BUILD` 与 `BUILD_CXX`/`CXX_FOR_BUILD`；前置到 `PATH` 的 `bin_dir` 仅含带前缀工具名，不遮蔽宿主 `cc`/`gcc`。
 
 ### 第三方只读依赖
 
@@ -375,6 +404,8 @@ sycc publish [armory.json|dir] [--platform <plat>...] [--base <base>] [--profile
 | `SYCC_REFRESH_DEPS=1` | 强制联网查询远端刷新 SemVer 范围与 `latest` 依赖缓存（默认优先本地缓存离线解析） |
 | `SYCC_NO_CCACHE=1` | 单次禁用 wrapper 内置 `ccache` |
 | `SYCC_QUIET_CCACHE_WARN=1` | 静默检测到外层 `CCACHE_DISABLE=1` 时的告警（优先移除外层 `CMAKE_*_COMPILER_LAUNCHER=ccache`） |
-| `SYCC_BASE` / `SYCC_DEVICE` / `SYCC_CONFIG` / `SYCC_COMPILER_ROOT` | 覆盖默认 Base、默认部署设备、本机配置文件路径与交叉工具链根目录 |
+| `SYCC_COMPILER` / `SYCC_LINKER` / `SYCC_CLANG_BIN` | 覆盖编译器后端（`gcc\|clang`）、链接器后端（`auto\|gnu\|lld`）与宿主机 `clang` 二进制路径（`base`/`klib`/`bsp` 显式设 `SYCC_COMPILER=clang` 直接报错） |
+| `SYCC_TOOLCHAIN` | 指定本机配置中的逻辑工具链槽位名（如 `gcc14`、`acoinfo`，禁止路径分隔符与绝对路径；缺失目标架构时直接报错不回退；`base`/`klib`/`bsp` 显式设置直接报错） |
+| `SYCC_BASE` / `SYCC_DEVICE` / `SYCC_CONFIG` / `SYCC_COMPILER_ROOT` | 覆盖默认 Base、默认部署设备、本机配置文件路径与交叉工具链根目录（`SYCC_COMPILER_ROOT` 支持 `:` 分隔多路径） |
 | `SYCC_FTP_PORT` / `SYCC_FTP_USER` / `SYCC_FTP_PASSWORD` | 覆盖 FTP 端口与凭据（优先级低于 CLI 参数、高于设备配置与默认 `21/root/root`） |
 | `XDG_CACHE_HOME` | 控制 `sycc` 缓存根目录（含依赖缓存与存量 Base 只读探针缓存 `$XDG_CACHE_HOME/sycc/inferred-abi/`，默认 `~/.cache/sycc/`） |

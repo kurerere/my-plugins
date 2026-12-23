@@ -303,7 +303,7 @@ sycc deploy [-d|--device <name|ip>] [--platform <plat>] [--base <base>] [--profi
 ```
 
 - `deploy` 按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位），打印本次部署的 profile 并在存在更新的其他 profile 产物时告警；亦可通过 `sycc build --deploy [<device>]` 构建后联动部署；`auto` 下 ARM64/X86_64 优先调用 `sydb`（`mkdir` + `put --verify` SHA-256 核验，`.ko` 可传 `--load` 执行 `modulereg`），其余架构自动回退内置被动模式 FTP。
-- 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署。板端运行命令、日志/探针、调试与串口操作归 `sylixos` 技能（`sydb`）。
+- 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署；`deploy` 拦截直接写入 `/` 根文件，并对非标准 SylixOS 顶层目录（如 `/share`）在 `sydb mkdir` 前预检板端 `/`，防止在内存 `rootFs` 创建无法写文件的空目录触发 `ENOSYS`（安装树含 `share/man` 等路径时配置 `[deploy].include`/`exclude`）。板端运行命令、日志/探针、调试与串口操作归 `sylixos` 技能（`sydb`）。
 
 ### 多 Profile 构建、环境与静态分析导出
 

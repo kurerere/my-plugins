@@ -42,7 +42,7 @@ python3 <SKILL_DIR>/scripts/sydb.py --board <IP> shutdown
 ```
 
 - **关键边界**：
-  - `exec` 走 `posix_spawnp` 加非阻塞双管道，支持环境变量、工作目录、大流量读写和超时 `SIGKILL`，用于 `/bin/*` 与业务 ELF。`shell` 走 `API_TShellExecBgEx` 且串行加锁，仅用于 `ts`/`mems`/`dmesg`/`netstat` 等 ttinyShell 内建命令。
+  - `exec` 走 `posix_spawnp` 加非阻塞双管道，支持环境变量、工作目录、大流量读写和超时 `SIGKILL`，用于 `/bin/*` 与业务 ELF。`shell` 走 `API_TShellExecBgEx` 且串行加锁，仅用于 `ts`/`mems`/`dmesg`/`netstat` 等 ttinyShell 内建命令（SylixOS 3.6.5 LTS 无 `dmesg`，返回 `command not found`，查内核 `printk` 日志需用 `kprobe load` + `kprobe log`，用完即 `kprobe unload`）。
   - 短命令用 `exec`（独立进程组，超时整组回收，支持 `--stack-size`）；长批处理或需实时看日志用 `proc spawn --log` + `read --follow --cursor` + `kill --pgroup`。
   - 日常一次性状态查看直接用 `ps`/`net`/`shell`，平时不主动加载 `kprobe`（尤其在稳定性/崩溃/低内存压测时保持内核干净）；仅在查线程栈大小与水位/阻塞/锁计数（`threads`）、窗口 CPU/VMM/堆增量（`diff`）、崩溃地址反查符号（`sym`）或自动化 JSON 采集/无串口预装抓内核日志环（`summary`/`log`）时按需 `kprobe load`，用完即 `unload`。
   - 默认端口 `23987` 若被旧进程或孤儿进程占用，直接显式传 `--port <空闲端口>`。

@@ -14,8 +14,8 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 | 任务 | 命令 |
 | --- | --- |
 | 新建项目 | `sycc create <name> [--lang c\|cpp] [--kind app\|lib\|ko]` |
-| 已有目录接入 / 旧工程迁移 | `sycc init` / `sycc migrate`（从 `.rlproject` / `.armoryrc.json` 迁移） |
-| 日常构建 | `sycc build --platform arm64` / `sycc build --all-targets` |
+| 已有目录接入 / 旧工程迁移 | `sycc init`（自动检测并迁移 `.rlproject` / `.armoryrc.json`，`--no-migrate` 跳过，`--remove-legacy` 清理旧文件；亦可单独运行 `sycc migrate`） |
+| 日常构建 | `sycc build --platform arm64` / `sycc build --all-targets`（构建全部 `targets.supported`）；加 `--deploy [<alias\|ip>]` 构建后直接部署本次产物 |
 | 上传部署到板卡 | `sycc device list`；`sycc deploy --device <alias\|ip> [--dest /tmp/...]`（`.ko` 加 `--load` 同时执行 `modulereg`） |
 | 离线 ELF/ABI 校验 | `sycc verify <elf> --platform arm64` |
 | Armory 打包与发布 | `sycc package` / `sycc publish [--dry-run]` |
@@ -42,9 +42,9 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 
 - **工具链物理路径与授权**：ACOINFO GCC 物理实路径必须包含 `/compiler/`（软链无法绕过 `cc1` 校验）；`lcs_type = server` 时可卸载 `senseshield`，但不可停止 `lcsproxy`（SysV SHM `0x348651fe`）。
 - **`Base (RO) -> klib (RO) -> BSP` 单向只读链**：下游严禁触发 Base 构建或清理；`abi_hash` 不匹配必须重编上游对齐，不要绕过校验。
-- **App `-shared` 禁 `-pie` 与 `.so`/自检底线**：用户态 App 必须保持 `-Wl,-shared -fPIC -shared`（切 `-pie` 会导致内核直供符号坍塌为 `R_*_NONE` 引发实板 `SIGILL`）；共享库 `.so` 严禁链接 `libvpmpdm.so`；`sycc verify --base-self-check` 仅用于 Base 系统库自检，绝不豁免 X86_64 red-zone 或 ARM64 `x18` 违规。
+- **App `-shared` 禁 `-pie` 与 `.so`/自检底线**：用户态 App 必须保持 `-Wl,-shared -fPIC -shared`（切 `-pie` 会导致内核直供符号坍塌为 `R_*_NONE` 引发实板 `SIGILL`）；`profile_dir/bin/` 仅保留带目标前缀的 wrapper 软链（已移除无前缀短名），避免 `PATH` 劫持宿主机 `cc`/`gcc`；共享库 `.so` 严禁链接 `libvpmpdm.so`；`sycc verify --base-self-check` 仅用于 Base 系统库自检，绝不豁免 X86_64 red-zone 或 ARM64 `x18` 违规。
 - **禁叠加外层 `ccache`**：wrapper 已内置驱动 `ccache` 并自动注入 `CCACHE_BASEDIR`，禁止在 CMake 或环境中再设 `CMAKE_C_COMPILER_LAUNCHER=ccache` / `CMAKE_CXX_COMPILER_LAUNCHER=ccache`。
-- **`scoped` 依赖与离线缓存**：OpenSSL / BoringSSL 等同名头冲突用 `scope = "scoped"`（或 `[deps.scoped_prefixes]`），通过 `SYCC_DEP_<ALIAS>_{ROOT,INCLUDE_DIR,LIB_DIR}` 绑定目标 target；SemVer 范围与 `latest` 默认优先命中本地缓存，需要联网刷新时设 `SYCC_REFRESH_DEPS=1`。
+- **`scoped` 依赖与离线缓存**：OpenSSL / BoringSSL 等同名头冲突用 `scope = "scoped"`（或 `[deps.scoped_prefixes]`），通过 `SYCC_DEP_<ALIAS>_{ROOT,INCLUDE_DIR,LIB_DIR}` 绑定目标 target（在 CMake 中对 `scoped` 依赖调用 `find_library`/`find_path` 时须加 `NO_CMAKE_FIND_ROOT_PATH`，因 `toolchain.cmake` 设 `CMAKE_FIND_ROOT_PATH_MODE_{LIBRARY,INCLUDE} ONLY` 且 `scoped` 依赖不在 `CMAKE_FIND_ROOT_PATH` 中）；SemVer 范围与 `latest` 默认优先命中本地缓存，需要联网刷新时设 `SYCC_REFRESH_DEPS=1`。
 - **部署安全护栏**：`base` 写板端系统目录必须显式传 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 禁止上板部署。
 - **禁止宿主机绝对路径与版本规范**：`.sycc/config.toml`（含 `[base_build]`、`[klib]`、`[bsp.klibs]`）严禁写入宿主机绝对路径（本机路径放 `~/.config/sycc/config.toml`）；正式 Armory 版本默认拒绝 `+build-meta`，仅临时调试传 `--allow-build-meta`。
 

@@ -281,12 +281,12 @@ sycc create <name> [--lang cpp|c] [--kind app|lib|ko|mixed|base|klib|bsp] \
   [--platform <plat>...] [--install-prefix <path>] [--base <alias>] [--dir <path>] [--force]
 sycc init [--name <name>] [--kind app|lib|ko|mixed|base|klib|bsp] \
   [--build-system cmake|autotools|make|gyp|custom] [--platform <plat>...] \
-  [--install-prefix <path>] [--base <alias>] [--force]
+  [--install-prefix <path>] [--base <alias>] [--force] [--no-migrate] [--remove-legacy]
 sycc migrate [--dir <path>] [--force] [--remove-legacy] [--json]
 ```
 
 - `create` 生成开箱即编的最小工程（`CMakeLists.txt`、`src/`、`.sycc/` 与 `.gitignore`），`app` 默认 `install_prefix = "/apps/<slug>"`、`ko` 默认 `"/lib/modules"` 且 `strip = false`、`lib` 默认 `"/usr/local"`，`[[armory]]` 省略 `include` 时自动复用 `[build].install_prefix`。
-- `init` 在当前目录生成 `.sycc/{.gitignore,config.toml,SYLIXOS.md}`（`app`/`lib`/`ko`/`mixed` 同时生成 `ARMORY_README.md`；`base`/`klib`/`bsp` 不生成），`--platform`（别名 `--arch`）支持重复传参或逗号分隔。
+- `init` 在当前目录生成 `.sycc/{.gitignore,config.toml,SYLIXOS.md}`（`app`/`lib`/`ko`/`mixed` 同时生成 `ARMORY_README.md`；`base`/`klib`/`bsp` 不生成），`--platform`（别名 `--arch`）支持重复传参或逗号分隔；检测到 `.rlproject/`、`.armoryrc.json` 或 `armory.json`（且 `--kind` 非 `base`/`klib`/`bsp`）时自动执行迁移并叠加 CLI 覆写参数，解析 `CMakeLists.txt` 的 `install(TARGETS/FILES ... DESTINATION ...)` 推断精确 `[[armory]].include`；传 `--no-migrate` 跳过自动迁移，`--remove-legacy` 迁移后清理旧元数据。
 - `migrate` 从 `.rlproject/` 与 `.armoryrc.json` / `armory.json` 迁移至 `.sycc/`，默认保留旧文件；构建与校验通过后再按需传 `--remove-legacy` 清理。
 
 ### 设备管理与产物部署
@@ -302,25 +302,26 @@ sycc deploy [-d|--device <name|ip>] [--platform <plat>] [--base <base>] [--profi
   [--apply-system] [--load] [--dry-run] [--json]
 ```
 
-- `deploy` 按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位）；`auto` 下 ARM64/X86_64 优先调用 `sydb`（`mkdir` + `put --verify` SHA-256 核验，`.ko` 可传 `--load` 执行 `modulereg`），其余架构自动回退内置被动模式 FTP。
+- `deploy` 按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位），打印本次部署的 profile 并在存在更新的其他 profile 产物时告警；亦可通过 `sycc build --deploy [<device>]` 构建后联动部署；`auto` 下 ARM64/X86_64 优先调用 `sydb`（`mkdir` + `put --verify` SHA-256 核验，`.ko` 可传 `--load` 执行 `modulereg`），其余架构自动回退内置被动模式 FTP。
 - 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署。板端运行命令、日志/探针、调试与串口操作归 `sylixos` 技能（`sydb`）。
 
 ### 多 Profile 构建、环境与静态分析导出
 
 ```bash
 sycc build [profile 选项] [--all-targets] [--cmake-bin <path>] [--policy-min <ver>] [-j N] [-D K=V...] \
-  [--target <t>...] [--clean-config] [--no-install] [--strip|--no-strip] [--verbose]
+  [--target <t>...] [--clean-config] [--no-install] [--strip|--no-strip] [--verbose] \
+  [--deploy [<device>]] [--deploy-dest <board_dir>] [--deploy-load] [--deploy-dry-run]
 sycc env [profile 选项] [--shell|--explain|--json|--clang-args [--cxx|--c] [--format extra-args|args|clangd|json]]
 sycc compile-db [profile 选项] [--input <path>] [--output <path>] [--in-place] [--json]
 sycc cmake [profile 选项] [--cmake-bin <path>] [--policy-min <ver>] [--build-dir <dir>] [-- <cmake 参数>...]
 sycc run [profile 选项] -- <命令>...
 ```
 
-- `build` 按 `[project].kind`（`base`/`klib`/`bsp`）与 `build_system`（`cmake`/`make`/`autotools`/`custom`）统一分发，支持 `--platform`（`--arch` 别名）与 `--all-targets`。CMake 路径单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256`）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（`ko` 模式自动禁用 `--strip`）。
+- `build` 按 `[project].kind`（`base`/`klib`/`bsp`）与 `build_system`（`cmake`/`make`/`autotools`/`custom`）统一分发，支持 `--platform`（`--arch` 别名）与 `--all-targets`（遍历 `targets.supported`，未配置时回退 `targets.default`）；`--deploy` 与 `--all-targets`/`--no-install` 互斥。CMake 路径单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256`）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（`ko` 模式自动禁用 `--strip`）。
 - `env`：`--shell` 输出可直接 `eval` 的 `env.sh`；`--explain` 打印工具链、头/库目录、`scoped` 依赖变量与符号 rsp 展开结果；`--clang-args` 导出目标架构的 Clang 兼容编译参数（默认 C++，`--c` 切 C；默认 `extra-args`，`--json` 时默认 `json`），自动过滤 GCC 专有标志，可用于 `clang-tidy` 或生成 `.clangd`（`--format clangd`）。
 - `compile-db` 展开 `compile_commands.json`（默认当前 profile 的 `<build_dir>/compile_commands.json`，未传 `--output` 或传 `--in-place` 时原地原子写回，幂等且跳过已展开条目与汇编文件），把 wrapper 隐藏的 `--target`/`-DSYLIXOS`/ABI 标志/头路径写入条目并过滤 Clang 不兼容标志。
 - `cmake` 配置阶段自动注入自包含 `toolchain.cmake`、`CMAKE_BUILD_TYPE` 及当前 profile 的 `cmake_defines`/`cmake_args`；传入 `--build` / `--install` 时直接透传（目标根前缀自动补 `DESTDIR`）。CMake 4.x 下旧上游工程可传 `--policy-min 3.5`。
-- `run` 在隔离交叉环境下执行 Make / Autotools / GYP / 自定义脚本：设置 `PATH`、`CC/CXX/AR/RANLIB/NM/STRIP`、`PKG_CONFIG_LIBDIR`、`SYCC_*`/`SYCC_DEP_*` 并清除 `PKG_CONFIG_PATH`，同时保留宿主 `BUILD_CC`/`CC_FOR_BUILD` 与 `BUILD_CXX`/`CXX_FOR_BUILD`。
+- `make`/`autotools`/`custom` 构建与 `sycc run` 统一在隔离交叉环境下执行：导出带目标前缀的 `CC/CXX/AR/RANLIB/NM/STRIP`、`PKG_CONFIG_LIBDIR`、`SYCC_*`/`SYCC_DEP_*` 并清除 `PKG_CONFIG_PATH`，同时保留宿主 `BUILD_CC`/`CC_FOR_BUILD` 与 `BUILD_CXX`/`CXX_FOR_BUILD`；前置到 `PATH` 的 `bin_dir` 仅含带前缀工具名，不遮蔽宿主 `cc`/`gcc`。
 
 ### 第三方只读依赖
 

@@ -208,7 +208,7 @@ TARGET_BOARD = "{board}"
 
 ## 核心子命令
 
-应用/库/内核模块构建与环境类命令（`build`、`env`、`compile-db`、`cmake`、`run`）共用 profile 选项：`--arch <plat>`、`--base <base>`、`--profile <name>`（内置 `release|debug` 或命名 `[profiles.<name>]`）、`--mode user|ko`、`--dep-prefix <dir|alias>`（可重复）、`--allow-ko <ko>`（可重复）、`--out-dir <dir>`、`--no-ccache`。
+应用/库/内核模块构建与环境类命令（`build`、`env`、`compile-db`、`cmake`、`run`）共用 profile 选项：`--platform <plat>`（别名 `--arch`，支持 `arm64`/`x64` 简写或 `sycc targets` 标准名）、`--base <base>`、`--profile <name>`（内置 `release|debug` 或命名 `[profiles.<name>]`）、`--mode user|ko`、`--dep-prefix <dir|alias>`（可重复）、`--allow-ko <ko>`（可重复）、`--out-dir <dir>`、`--no-ccache`。
 
 ### 环境体检与平台查询
 
@@ -251,7 +251,9 @@ sycc base deploy-list <base> [--platform <plat>|--arch <arch>] [--profile <name>
   1. **`.sycc/config.toml` 覆写**（`mapping_source = "config"`）：命中 `[[base_build.deploy.rules]]` 按配置排除（`exclude = true`）或指定 `board_path`、`category`；
   2. **内置标准表 + 源 Base `.reproject` `<UploadPath>`**（`builtin` / `reproject`）：内置覆盖 `libvpmpdm.so`/`libstdc++.so`/`libcextern.so`、`*.ko`、内置命令、ECS 与 7 个中间件的标准板端路径；若源 Base 根目录或组件目录的 `.reproject` `<UploadPath>` 给出不同路径或补充映射，采用 `.reproject`；
   3. **自动兜底与 `unmapped` 告警**（`fallback` / `unmapped`）：未命中前两级时，`*.ko -> /lib/modules/<name>`、`*.so`/`*.so.* -> /lib/<name>`；其余未识别运行态文件不拷入 `deploy/` 树，记为 `unmapped = true`、`board_path = null` 并在 `unmapped_warnings` 告警，需在 `[[base_build.deploy.rules]]` 中显式声明。
-- **配合 `sydb` 按需增量同步**：`sycc` 不直接连接板卡；Agent 先用 `sycc base deploy-list <base> --platform <PLAT> [--component ...] [--category ...] --json` 拿到 `deploy_root`、`local_path`、`board_path`、`sha256`、`size`，按需筛选后交由 `sylixos` 技能的 `sydb` 增量上传到对应 `board_path`。
+- **板端同步方式**：
+  - **直接同步**：在 Base 工程内运行 `sycc deploy --device <name|ip> [--component <name>] [--category <cat>] [--dest /tmp/...|--apply-system|--dry-run]`（底层对 ARM64/X86_64 自动调用 `sydb` 做 SHA-256 校验传输，其余架构回退内置 FTP；直接写板端系统路径需显式 `--apply-system`，详见下文「设备管理与产物部署」）。
+  - **清单定制同步**：需自定义筛选或脚本化增量推送时，运行 `sycc base deploy-list <base> --platform <PLAT> [--component ...] [--category ...] --json` 导出 `deploy_root`、`local_path`、`board_path`、`sha256`、`size`，再交由 `sylixos` 技能的 `sydb` 按需同步。
 
 ### 内核静态库（klib）与 BSP
 
@@ -301,7 +303,7 @@ sycc deploy [-d|--device <name|ip>] [--platform <plat>] [--base <base>] [--profi
 ```
 
 - `deploy` 按 `[deploy].files > [deploy].include > install_dir` 1:1 上传（指定 `--dest` 时自动剥离 `install_prefix` 前缀重定位）；`auto` 下 ARM64/X86_64 优先调用 `sydb`（`mkdir` + `put --verify` SHA-256 核验，`.ko` 可传 `--load` 执行 `modulereg`），其余架构自动回退内置被动模式 FTP。
-- 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署。运行、调试与串口操作仍归 `sylixos` 技能（`sydb`）。
+- 安全护栏：`base` 写系统路径需显式 `--apply-system`（或 `--dest /tmp/...` / `--dry-run`），`bsp` 需显式 `--dest`，`klib` 拒绝上板部署。板端运行命令、日志/探针、调试与串口操作归 `sylixos` 技能（`sydb`）。
 
 ### 多 Profile 构建、环境与静态分析导出
 

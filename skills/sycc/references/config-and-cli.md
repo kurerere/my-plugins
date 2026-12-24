@@ -357,6 +357,8 @@ sycc deploy [-d|--device <name|ip>] [--platform <plat>] [--base <base>] [--profi
 sycc build [profile 选项] [--all-targets] [--cmake-bin <path>] [--policy-min <ver>] [-j N] [-D K=V...] \
   [--target <t>...] [--clean-config] [--no-install] [--strip|--no-strip] [--verbose] \
   [--deploy [<device>]] [--deploy-dest <board_dir>] [--deploy-verify size|sha256|none] [--deploy-dry-run]
+sycc clean [--platform|--arch <plat>...] [--profile <name>] [--out-dir <dir>] \
+  [--build] [--install] [--profiles] [--dist] [--staging] [--all] [--dry-run] [--json]
 sycc env [profile 选项] [--shell|--explain|--json|--clang-args [--cxx|--c] [--format extra-args|args|clangd|json]]
 sycc compile-db [profile 选项] [--input <path>] [--output <path>] [--in-place] [--json]
 sycc cmake [profile 选项] [--cmake-bin <path>] [--policy-min <ver>] [--build-dir <dir>] [-- <cmake 参数>...]
@@ -364,6 +366,7 @@ sycc run [profile 选项] -- <命令>...
 ```
 
 - `build` 按 `[project].kind`（`base`/`klib`/`bsp`）与 `build_system`（`cmake`/`make`/`autotools`/`custom`）统一分发，支持 `--platform`（`--arch` 别名）与 `--all-targets`（遍历 `targets.supported`，未配置时回退 `targets.default`）；`--deploy` 与 `--all-targets`/`--no-install` 互斥。`base`/`klib`/`bsp` 工程自动忽略全局 `compiler`/`linker`/`toolchain_order` 固定走原版 ACOINFO GCC + GNU `ld`，显式传入 `--compiler clang`、`--linker lld|mold`、`--toolchain` 或对应环境变量/工程配置时直接报错。CMake 路径单进程完成 profile 物化、SHA256 配置指纹（`.sycc-config.sha256` / `.sycc-toolchain.sha256`，含 `compiler`/`linker`/真实 `gcc`、`real_clang`、`real_lld`、`real_mold`、`llvm_gold_plugin` 规范路径与 GCC 版本，切换编译器、链接器或工具链槽位自动清理过期构建目录并重配）跳过/增量 configure、Ninja/CMake 构建与基于 `.sycc-install.stamp` 的按需安装和 strip（`ko` 模式自动禁用 `--strip`）。
+- `clean` 离线清理构建产物、安装目录、物化 profile 缓存、Armory `dist` 及本工程对应的 `base`/`klib`/`bsp` staging 目录（无需 Base SDK 或工具链）。无参数或 `--all` 全量清理（`--all` 与筛选/作用域选项互斥）；仅传 `--platform`/`--profile` 时默认清理匹配槽位的 `build`/`install`/`profiles`/`staging` 并保留 `dist`；严格保护源码目录、`.sycc/config.toml`、`.sycc/deps` 及共享缓存（`cache/deps`、`cache/ccache`），`--dry-run` 仅预览不删除。
 - `env`：`--shell` 输出可直接 `eval` 的 `env.sh`（含 `SYCC_COMPILER`/`SYCC_LINKER`/`SYCC_TOOLCHAIN_SOURCE`）；`--explain` 打印生效工具链槽位、GCC 版本、`origin`、回退来源、Base `libstdc++` GCC 主版本、头/库目录、`scoped` 依赖变量与符号 rsp 展开结果（Clang 与 `mold` 模式下同时展示 `Real Mold:`、`LLVMgold plugin:`、`Mold ld-shim:`、`crtend0.o:`、target triple、真实 Clang/LD/LLD 与 CRT startfiles/endfiles）；`--clang-args` 导出目标架构的 Clang 兼容编译参数（默认 C++，`--c` 切 C；默认 `extra-args`，`--json` 时默认 `json`），自动过滤 GCC 专有标志，可用于 `clang-tidy` 或生成 `.clangd`（`--format clangd`）。
 - `compile-db` 展开 `compile_commands.json`（默认当前 profile 的 `<build_dir>/compile_commands.json`，未传 `--output` 或传 `--in-place` 时原地原子写回，幂等且跳过已展开条目与汇编文件），把 GCC/Clang wrapper 隐藏的 `--target`/`-DSYLIXOS`/ABI 标志/头路径写入条目并过滤 Clang 不兼容标志。
 - `cmake` 配置阶段自动注入自包含 `toolchain.cmake`（继承 `--compiler`/`--linker`/`--toolchain`，Clang 模式加载内置 `Platform/SyccSylixOS-Clang*.cmake`）、`CMAKE_BUILD_TYPE` 及当前 profile 的 `cmake_defines`/`cmake_args`；传入 `--build` / `--install` 时直接透传（目标根前缀自动补 `DESTDIR`）。CMake 4.x 下旧上游工程可传 `--policy-min 3.5`。

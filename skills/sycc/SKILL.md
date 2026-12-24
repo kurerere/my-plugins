@@ -15,7 +15,7 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 | --- | --- |
 | 新建项目 | `sycc create <name> [--lang c\|cpp] [--kind app\|lib\|ko] [--compiler gcc\|clang]` |
 | 已有目录接入 / 旧工程迁移 | `sycc init`（自动检测并迁移 `.rlproject` / `.armoryrc.json`，`--no-migrate` 跳过，`--remove-legacy` 清理旧文件；亦可单独运行 `sycc migrate`） |
-| 日常构建 | `sycc build --platform arm64 [--compiler gcc\|clang] [--linker auto\|gnu\|lld\|mold] [--toolchain <name>]` / `sycc build --all-targets`；加 `--deploy [<alias\|ip>]` 构建后直接部署本次产物 |
+| 日常构建 / 清理 | `sycc build --platform arm64 [--compiler gcc\|clang] [--linker auto\|gnu\|lld\|mold] [--toolchain <name>]` / `sycc build --all-targets`（加 `--deploy [<alias\|ip>]` 构建后直接部署）；`sycc clean [--platform <plat>] [--profile <name>] [--build\|--install\|--profiles\|--dist\|--staging\|--all] [--dry-run]` |
 | 上传部署到板卡 | `sycc device list`；`sycc deploy --device <alias\|ip> [--dest /tmp/...] [--verify size\|sha256\|none]`（`.ko` 加载 `modulereg` 交由 `sylixos` 技能执行） |
 | 离线 ELF/ABI 校验 | `sycc verify <elf> --platform arm64` |
 | Armory 打包与发布 | `sycc package` / `sycc publish [--dry-run]` |

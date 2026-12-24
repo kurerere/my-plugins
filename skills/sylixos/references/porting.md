@@ -15,7 +15,9 @@
 
 - 进程创建：`fork()` 头文件有声明但内核实现返回 `ENOSYS`，不存在复制当前地址空间的路径，进程创建须改用 `posix_spawn` 或 `exec`。
 - 可选内核模块符号。SylixOS 应用以 `-shared` 链接，链接期不拦截未定义符号。例如 SysV SHM 接口 `shmget`、`shmat`、`shmdt` 和 `shmctl` 位于可选模块 `xsiipc.ko`，不在基线 `symbol.c` 导出表中。目标板未加载对应模块时运行期会报 `[ld] can not find symbol`。应比对 `nm -D --undefined-only` 的全部 `U` 符号与当前 SDK `symbol.c`、`libvpmpdm.so`、`libcextern.so` 导出表，优先通过上游开关（如 `CONFIG_NO_SHM`）裁剪可选特性。
-- 其他常见缺失或桩接口：`vfork`、`epoll_create*`、`openat` 等 `*at` 文件接口、`sendfile`、`link` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。
+- 其他常见缺失或桩接口：`vfork`、`epoll_create*`、`openat` 等 `*at` 文件接口、`sendfile`、`link`、`getauxval` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。其中 `getauxval` 在用户态与内核符号表均未导出，`-shared` 链接期不拦截，板端加载报 `[ld] can not find symbol: getauxval`；AArch64 如需探测硬件能力仅可弱引用 `bspInfoHwcap()`（现有 BSP 未置位 `HWCAP_ATOMICS`）。
+- 原生 ELF TLS：SylixOS 加载器未实现标准原生 ELF TLS 重定位（如 `R_AARCH64_TLS*`、`R_X86_64_TPOFF*`）与 `.tdata`/DTV 初始化，仅面向 Go runtime 提供 16B 纯零静态 `PT_TLS` 槽位（`.init_array` 期间 `TPIDR_EL0` 仍为 `0`）。C/C++ 移植与工具链配置须维持 emulated TLS（GCC `--disable-tls` / Clang `-femulated-tls`），具体以当前内核 `elf_loader.c` 与架构 `*Elf.c` 为准。
+- `STT_GNU_IFUNC` / `R_*_IRELATIVE`：加载器不支持 IFUNC 间接重定位。移植含多版本分发的库（如 `libatomic`、`target_clones` 或 configure `try_ifunc`）时须显式关闭，避免宿主机编过而板端加载报 `ERROR_LOADER_RELOCATE`。
 
 ## 平台 API 差异核对点
 
@@ -26,6 +28,7 @@
 | `MADV_NOCORE` 与 `MADV_DONTDUMP` | SDK 定义、运行支持及安全与功能要求 | 勿设为 `0` 掩盖缺失，仅按允许降级方案处理 |
 | `optarg` 与 `optind` | 头文件实现为宏、TLS 还是外部变量 | 采用实际声明，勿复制他处 `extern` |
 | `SCHED_OTHER` 与 `SCHED_RR` | 当前常量定义与实际调度语义 | 数值相等时处理 `switch` 重复 `case`，勿据此假定策略等价 |
+| `EOVERFLOW` 与 `E2BIG` | 头文件常量数值定义 | 数值相等时保护 `errno` `switch` 重复 `case` |
 
 ## 跨架构扩展（含 x86-64）
 
@@ -67,3 +70,8 @@
 - 目标板 `/etc/profile` 开启 `VPROC_EXIT_FORCE="1"` 时，主线程从 `main()` 返回会进入 `vprocExit()`。该流程早于 `vprocAtExit()` 执行 `vprocThreadKill()`，向残留子线程发送 `SIGKILL`。子线程在 `__signalKillHandle()` 中调用 `vprocSetImmediatelyTerm(pid, SIGKILL)` 写入 `VP_iExitSignal = 9`，导致父进程 `waitpid()` 收到 `status = 2304`（`0x0900`），覆盖正常的 `exit(0)`。
 - 凡是自建后台线程池或应用内 AIO 工作线程的程序，必须在 `main()` 返回前主动唤醒并通过 `API_ThreadJoin` 或 `pthread_join` 回收全部后台线程，不能放到 `atexit()` 或析构函数中。
 - 验证子进程真实退出状态时，使用 `posix_spawn` 配合 `waitpid` 校验 `WIFEXITED(status)` 和 `WEXITSTATUS(status)`，不以 ttinyShell 的 `echo $?` 作为唯一依据。
+
+### 动态 `libstdc++.so` 隐藏 unwinder 导致 C++ 异常 `terminate`
+
+- 部分 Base 的 `libstdc++.so` 将 `_Unwind_RaiseException`、`__register_frame_info` 设为 `LOCAL` 隐藏符号。应用同时动态链接 `libstdc++.so` 与静态 `libgcc.a` 时，两套 FDE 表相互分离，抛异常会因查不到应用 FDE 直接触发 `terminate`（RC=134）。
+- 排查时用 `readelf -sW libstdc++.so` 核查 `_Unwind_RaiseException` 绑定属性（`LOCAL` 即受影响）；规避方案为统一改用 `-static-libstdc++` 并补齐 `-ldsohandle -lcextern`。

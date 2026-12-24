@@ -43,7 +43,7 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 - **工具链物理路径、授权与开源版识别**：ACOINFO 商业版 GCC（`cc1` 含 `ACOINFO_DOCKER_LICENSE`）物理实路径必须包含 `/compiler/`（软链无法绕过校验），`lcs_type = server` 时可卸载 `senseshield` 但不可停止 `lcsproxy`（SysV SHM `0x348651fe`）；自建开源版 GCC（如 GCC 14）由 `sycc doctor` 自动识别并豁免 `/compiler/` 路径与 SHM 报错。
 - **内核工程严禁使用新工具链**：`base` / `klib` / `bsp` 工程严禁使用 Clang 或自建/自定义 GCC 工具链——全局 `~/.config/sycc/config.toml` 的 `compiler` 与 `toolchain_order` 在内核工程中自动忽略并固定走原版 ACOINFO GCC；CLI、环境变量或工程配置显式指定时直接报错拦截。
 - **Clang 交叉编译与多工具链回退**：
-  - Clang 覆盖 11 架构（`csky`/`sw64` 上游 LLVM 不支持，直接报错），自动复用同架构解析出的 GCC sysroot（含头、`libstdc++`、CRT、`libgcc`）；默认 `--linker auto` 走 GNU `ld` 保留内核符号校验，`-flto`/`-flto=thin` 或 `--linker lld` 自动切 `ld.lld`（配 `llvm-ar`/`llvm-ranlib`/`llvm-nm`、SylixOS 安全标志与 `crtend0.o` 终结符）。
+  - Clang 覆盖 11 架构（`csky`/`sw64` 上游 LLVM 不支持，直接报错），自动复用同架构解析出的 GCC sysroot（含头、`libstdc++`、CRT、`libgcc`）；默认 `--linker auto` 走 GNU `ld` 保留内核符号校验，`-flto`/`-flto=thin` 或 `--linker lld` 自动切 `ld.lld`（配 `llvm-ar`/`llvm-ranlib`/`llvm-nm`、SylixOS 安全标志，并按需在 `crtend.o` 缺失 `.ctors`/`.dtors` 0 终结符时注入 `crtend0.o`）。
   - 未显式指定 `--toolchain` 时按 `toolchain_order` 顺序查找，未覆盖架构或半成品槽位自动回退原版 `acoinfo`；显式指定 `--toolchain <name>` / `SYCC_TOOLCHAIN` / 工程 `toolchain`（仅限逻辑名）缺失目标架构时直接报错不静默降级。工具链 GCC 主版本高于 Base `libstdc++.so` 主版本且未用 `-static-libstdc++` 时触发预警。
 - **`Base (RO) -> klib (RO) -> BSP` 单向只读链**：下游严禁触发 Base 构建或清理；`abi_hash` 不匹配必须重编上游对齐，不要绕过校验。
 - **App `-shared` 禁 `-pie` 与 `.so`/自检底线**：用户态 App 必须保持 `-Wl,-shared -fPIC -shared`（切 `-pie` 会导致内核直供符号坍塌为 `R_*_NONE` 引发实板 `SIGILL`）；`profile_dir/bin/` 仅保留带目标前缀的 wrapper 软链（已移除无前缀短名），避免 `PATH` 劫持宿主机 `cc`/`gcc`；共享库 `.so` 严禁链接 `libvpmpdm.so`；`sycc verify --base-self-check` 仅用于 Base 系统库自检，绝不豁免 X86_64 red-zone 或 ARM64 `x18` 违规。

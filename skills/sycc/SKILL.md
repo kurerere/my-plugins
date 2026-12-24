@@ -1,11 +1,11 @@
 ---
 name: sycc
-description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接入、多架构构建（GCC/Clang 与多工具链按架构回退）、原生 FTP 产物部署、环境体检、Base/klib/BSP 隔离构建、离线 ELF/ABI 校验、静态分析导出、.rlproject 迁移与 Armory 打包发布。触发场景：新建 SylixOS 工程（sycc create）、已有目录接入或迁移（sycc init/migrate）、配置 .sycc/config.toml（kind = app|lib|ko|mixed|base|klib|bsp）、多架构交叉构建与编译器/链接器/工具链切换（sycc build --platform ... / --all-targets / --compiler clang / --linker lld / --toolchain gcc14）、配置本机 toolchain_order 与多工具链回退、管理开发板与上传部署构建产物（sycc device、sycc deploy --device ...）、环境体检（sycc doctor）、Base/klib/BSP 隔离构建与部署视图（sycc base build/register/unpack/inspect/diff/deploy-list、sycc klib build、sycc bsp build/verify）、管理多 Profile 与 global/scoped 只读依赖（sycc dep fetch）、离线校验（sycc verify，含 --base-self-check）、导出 compile-db/--clang-args，或 Armory 打包发布（sycc package/publish）。不负责板端运行命令、.ko 模块加载（modulereg）、日志与内核探针、串口与 GDB（归 sylixos 技能）、AcoHub/离线手册、API 移植差异、旧 rl-* 工作区或远端 armory search/install（归 sylixos 技能）。
+description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接入、多架构构建（官方 GCC / Clang 与 GNU ld / ld.lld / mold 链接器、分 profile 切换与多工具链槽位按架构回退）、原生 FTP 产物部署、环境体检、Base/klib/BSP 隔离构建、离线 ELF/ABI 校验、静态分析导出、.rlproject 迁移与 Armory 打包发布。触发场景：新建 SylixOS 工程（sycc create）、已有目录接入或迁移（sycc init/migrate）、配置 .sycc/config.toml（kind = app|lib|ko|mixed|base|klib|bsp）、多架构交叉构建与编译器/链接器/工具链切换（sycc build --platform ... / --all-targets / --compiler clang / --linker auto|gnu|lld|mold / --toolchain <name>）、配置本机 [profiles.<name>] 或 toolchain_order、管理开发板与上传部署构建产物（sycc device、sycc deploy --device ...）、环境体检（sycc doctor）、Base/klib/BSP 隔离构建与部署视图（sycc base build/register/unpack/inspect/diff/deploy-list、sycc klib build、sycc bsp build/verify）、管理多 Profile 与 global/scoped 只读依赖（sycc dep fetch）、离线校验（sycc verify，含 --base-self-check）、导出 compile-db/--clang-args，或 Armory 打包发布（sycc package/publish）。不负责板端运行命令、.ko 模块加载（modulereg）、日志与内核探针、串口与 GDB（归 sylixos 技能）、AcoHub/离线手册、API 移植差异、旧 rl-* 工作区或远端 armory search/install（归 sylixos 技能）。
 ---
 
 # sycc
 
-`sycc` 是 SylixOS 应用、共享库、内核模块及 Base / klib / BSP 的纯 Rust 交叉构建、离线校验、板端产物部署与 Armory 打包 CLI（默认 `~/.local/bin/sycc`，零 `.realevo/` 耦合，不改动系统 CMake 目录），支持 GCC / 宿主机 Clang（11 架构，含 `ld.lld` LTO）双前端与多工具链槽位按架构自动回退。
+`sycc` 是 SylixOS 应用、共享库、内核模块及 Base / klib / BSP 的纯 Rust 交叉构建、离线校验、板端产物部署与 Armory 打包 CLI（默认 `~/.local/bin/sycc`，零 `.realevo/` 耦合，不改动系统 CMake 目录），对接官方 SylixOS GCC 工具链（保留多工具链槽位用于管理多版本官方 RealEvo GCC），并支持可选宿主机 Clang 前端（11 架构）以及 GNU `ld`、`ld.lld`、`mold` 三种链接器。
 
 **职责边界**：`sycc` 与 `sydb` 零互相依赖。工程创建、交叉构建、离线校验、Armory 打包发布及产物上传部署（`sycc deploy`，全架构统一使用内置原生被动模式 FTP，支持顶层目录预检、同目录临时文件原子替换、权限同步、`--verify size|sha256|none` 校验与 `SITE SYNC` 落盘）归 `sycc`；板端运行命令、`.ko` 模块加载（`modulereg`）、日志/内核探针、串口、GDB 与系统排障归 `sylixos` 技能（`sydb` / Telnet）。
 
@@ -15,7 +15,7 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 | --- | --- |
 | 新建项目 | `sycc create <name> [--lang c\|cpp] [--kind app\|lib\|ko] [--compiler gcc\|clang]` |
 | 已有目录接入 / 旧工程迁移 | `sycc init`（自动检测并迁移 `.rlproject` / `.armoryrc.json`，`--no-migrate` 跳过，`--remove-legacy` 清理旧文件；亦可单独运行 `sycc migrate`） |
-| 日常构建 | `sycc build --platform arm64 [--compiler gcc\|clang] [--linker auto\|gnu\|lld] [--toolchain <name>]` / `sycc build --all-targets`；加 `--deploy [<alias\|ip>]` 构建后直接部署本次产物 |
+| 日常构建 | `sycc build --platform arm64 [--compiler gcc\|clang] [--linker auto\|gnu\|lld\|mold] [--toolchain <name>]` / `sycc build --all-targets`；加 `--deploy [<alias\|ip>]` 构建后直接部署本次产物 |
 | 上传部署到板卡 | `sycc device list`；`sycc deploy --device <alias\|ip> [--dest /tmp/...] [--verify size\|sha256\|none]`（`.ko` 加载 `modulereg` 交由 `sylixos` 技能执行） |
 | 离线 ELF/ABI 校验 | `sycc verify <elf> --platform arm64` |
 | Armory 打包与发布 | `sycc package` / `sycc publish [--dry-run]` |
@@ -35,16 +35,18 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 └── out/               # profiles、build、install、base/klib/bsp 与 dist 产物（入 .gitignore）
 ```
 
-- **本机配置与优先级**：本机 `[bases]`、`[devices.<name>]`、`[dep_prefixes.<alias>]`、`compiler`/`linker`/`clang_bin`/`clangxx_bin`/`lld_bin`、`toolchain_order` 与 `[toolchains.<name>]` 存放在 `~/.config/sycc/config.toml`（可由 `SYCC_CONFIG` 或 `XDG_CONFIG_HOME` 覆盖）；优先级为 `CLI（--compiler/--linker/--toolchain/--base 等）> 环境变量（SYCC_BASE/SYCC_COMPILER/SYCC_LINKER/SYCC_TOOLCHAIN 等）> [profiles.<name>] > [build] / .sycc/config.toml > ~/.config/sycc/config.toml > 默认`。
+- **本机配置与优先级**：本机 `[bases]`、`[devices.<name>]`、`[dep_prefixes.<alias>]`、`compiler`/`linker`/`toolchain`/`clang_bin`/`clangxx_bin`/`lld_bin`/`mold_bin`、`[profiles.<name>]`、`toolchain_order` 与 `[toolchains.<name>]` 存放在 `~/.config/sycc/config.toml`（可由 `SYCC_CONFIG` 或 `XDG_CONFIG_HOME` 覆盖）；优先级为 `CLI（--compiler/--linker/--toolchain/--base 等）> 环境变量（SYCC_BASE/SYCC_COMPILER/SYCC_LINKER/SYCC_TOOLCHAIN 等）> 工程 [profiles.<name>] > 工程 [build] / .sycc/config.toml > 本机 [profiles.<name>]（沿 inherits 链） > 本机顶层配置 > toolchain_order / 默认`。
 - **单一 `install_prefix` 真相源**：`[build].install_prefix` 联动 `install`、`package`（`[[armory]]` 省略 `include`/`files` 时自动沿用）与 `deploy` 默认板端路径（指定 `--dest` 时自动剥离前缀重定位）。默认值：`app` 为 `/apps/<name>`，`ko` 为 `/lib/modules`（且禁用 strip），`lib` 为 `/usr/local`。
 
 ## 高频硬约束
 
-- **工具链物理路径、授权与开源版识别**：ACOINFO 商业版 GCC（`cc1` 含 `ACOINFO_DOCKER_LICENSE`）物理实路径必须包含 `/compiler/`（软链无法绕过校验），`lcs_type = server` 时可卸载 `senseshield` 但不可停止 `lcsproxy`（SysV SHM `0x348651fe`）；自建开源版 GCC（如 GCC 14）由 `sycc doctor` 自动识别并豁免 `/compiler/` 路径与 SHM 报错。
-- **内核工程严禁使用新工具链**：`base` / `klib` / `bsp` 工程严禁使用 Clang 或自建/自定义 GCC 工具链——全局 `~/.config/sycc/config.toml` 的 `compiler` 与 `toolchain_order` 在内核工程中自动忽略并固定走原版 ACOINFO GCC；CLI、环境变量或工程配置显式指定时直接报错拦截。
-- **Clang 交叉编译与多工具链回退**：
-  - Clang 覆盖 11 架构（`csky`/`sw64` 上游 LLVM 不支持，直接报错），自动复用同架构解析出的 GCC sysroot（含头、`libstdc++`、CRT、`libgcc`）；默认 `--linker auto` 走 GNU `ld` 保留内核符号校验，`-flto`/`-flto=thin` 或 `--linker lld` 自动切 `ld.lld`（配 `llvm-ar`/`llvm-ranlib`/`llvm-nm`、SylixOS 安全标志，并按需在 `crtend.o` 缺失 `.ctors`/`.dtors` 0 终结符时注入 `crtend0.o`）。
-  - 未显式指定 `--toolchain` 时按 `toolchain_order` 顺序查找，未覆盖架构或半成品槽位自动回退原版 `acoinfo`；显式指定 `--toolchain <name>` / `SYCC_TOOLCHAIN` / 工程 `toolchain`（仅限逻辑名）缺失目标架构时直接报错不静默降级。工具链 GCC 主版本高于 Base `libstdc++.so` 主版本且未用 `-static-libstdc++` 时触发预警。
+- **工具链物理路径与授权**：ACOINFO 商业版 GCC（`cc1` 含 `ACOINFO_DOCKER_LICENSE`）物理实路径必须包含 `/compiler/`（软链无法绕过校验），`lcs_type = server` 时可卸载 `senseshield` 但不可停止 `lcsproxy`（SysV SHM `0x348651fe`）；非商业版 `cc1` 由 `sycc doctor` 自动识别并豁免 `/compiler/` 路径与 SHM 报错。
+- **内核工程严禁使用 Clang、非 GNU 链接器或自定义工具链**：`base` / `klib` / `bsp` 工程严禁使用 Clang、`ld.lld`、`mold` 或自定义/新 GCC 工具链槽位——全局 `~/.config/sycc/config.toml` 的 `compiler`、`linker` 与 `toolchain_order` 在内核工程中自动忽略并固定走原版 ACOINFO GCC + GNU `ld`；CLI（`--compiler clang` / `--linker lld|mold` / `--toolchain`）、环境变量或工程配置显式指定时直接报错拦截。
+- **Clang 交叉编译、链接器矩阵（GNU `ld` / `ld.lld` / `mold`）与多工具链回退**：
+  - **链接器支持矩阵**：GCC 模式支持 `gnu`/`mold`（默认 `auto` -> `gnu`，显式 `--linker lld` 报错）；Clang 模式支持 `gnu`/`lld`/`mold`（默认 `auto` -> 优先 `lld`，SPARC32 或缺失 `ld.lld` 时回退 `gnu`，同时支持 `-fuse-ld=mold|lld|bfd`）。
+  - **Clang 覆盖与优化**：覆盖 11 架构（`csky`/`sw64` 不支持），直接复用解析出的官方 SylixOS GCC sysroot（头、`libstdc++`、CRT、`libgcc`）；`ld.lld` 与 `mold` 链接后复用 `verify-index.json` 执行毫秒级强未定义符号校验（缺失立即删产物并报错，`SYCC_NO_LINK_SYMCHECK=1` 临时关闭）；用户态 App 默认注入匿名导出表（仅导出运行时入口与 ABI 符号及动态 `libstdc++` 可替换分配器，零 `.gnu.version*`）；LTO 链接期透传 `-O*`/`-flto=<N|auto>` 并启用 ThinLTO cache；官方 `crtend.o` 缺失 `.ctors`/`.dtors` 0 终结符时自动按需生成并注入 `crtend0.o`；同 profile 切换编译器/链接器/工具链自动清理旧 CMake 缓存。
+  - **`mold` 集成**：支持 `arm64`/`x64`/`x86`/`arm`（其余架构因官方 GCC `.eh_frame` 符号限制、`-G` 不兼容或不支持而被拦截）；GCC + `mold` 通过 `<profile_dir>/ld-shim/{ld,real-ld}` 接管（支持原生 `-flto`，`-r -flto` 与 32 位仿真自动回退 `ld.bfd`）；Clang + `mold` LTO/ThinLTO 自动挂载 `LLVMgold.so`（`-plugin-opt=-emulated-tls`），缺失时报错提示安装或改用 `--linker lld`。
+  - **多工具链槽位**：保留 `[toolchains.<name>]` / `toolchain_order`（用于管理多版本官方 RealEvo GCC），未显式指定 `--toolchain` 时按顺序查找并自动回退原版 `acoinfo`；显式指定槽位且目标架构缺失时直接报错不静默降级。
 - **`Base (RO) -> klib (RO) -> BSP` 单向只读链**：下游严禁触发 Base 构建或清理；`abi_hash` 不匹配必须重编上游对齐，不要绕过校验。
 - **App `-shared` 禁 `-pie` 与 `.so`/自检底线**：用户态 App 必须保持 `-Wl,-shared -fPIC -shared`（切 `-pie` 会导致内核直供符号坍塌为 `R_*_NONE` 引发实板 `SIGILL`）；`profile_dir/bin/` 仅保留带目标前缀的 wrapper 软链（已移除无前缀短名），避免 `PATH` 劫持宿主机 `cc`/`gcc`；共享库 `.so` 严禁链接 `libvpmpdm.so`；`sycc verify --base-self-check` 仅用于 Base 系统库自检，绝不豁免 X86_64 red-zone 或 ARM64 `x18` 违规。
 - **禁叠加外层 `ccache`**：wrapper 已内置驱动 `ccache` 并自动注入 `CCACHE_BASEDIR`，禁止在 CMake 或环境中再设 `CMAKE_C_COMPILER_LAUNCHER=ccache` / `CMAKE_CXX_COMPILER_LAUNCHER=ccache`。

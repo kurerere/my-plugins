@@ -15,11 +15,13 @@ from .bootstrap import (
     DEFAULT_REMOTE_BIN,
     DEFAULT_REMOTE_DIR,
     clear_board_state,
+    discover_board_alias,
     ensure_boardd,
     is_matching_boardd_cmdline,
     load_board_state,
     local_boardd_sha256,
     repo_default_kprobe,
+    save_board_state,
 )
 
 _CAP_TABLE = (
@@ -184,6 +186,7 @@ class BoardClient:
         self.host = host
         self.port = port
         self.token = token
+        self._explicit_token = bool(token)
         self.timeout = _default_client_timeout() if timeout is None else float(timeout)
         self.arch = arch
         self.sock: socket.socket | None = None
@@ -231,8 +234,8 @@ class BoardClient:
 
     def connect(self, auto_bootstrap: bool = True) -> None:
         saved = load_board_state(self.host)
-        if not self.token and saved.get("port", DEFAULT_PORT) == self.port:
-            self.token = saved.get("token", "")
+        if not self._explicit_token:
+            self.token = saved.get("token", "") if saved.get("port", DEFAULT_PORT) == self.port else ""
         cached_arch = self.arch or saved.get("arch", "")
         local_sha = local_boardd_sha256(arch=cached_arch) if cached_arch else ""
         sha_ok = (
@@ -240,15 +243,45 @@ class BoardClient:
             or not saved.get("bin_sha256")
             or saved.get("bin_sha256") == local_sha
         )
+        auth_denied = False
         if self.token and (not auto_bootstrap or (saved.get("port") == self.port and sha_ok)):
             try:
                 self._open_and_auth(timeout=min(self.timeout, 1.5) if auto_bootstrap else self.timeout)
                 return
+            except proto.SydbError as exc:
+                if not auto_bootstrap:
+                    if self._explicit_token or exc.code != errno.EACCES:
+                        raise
+                    auth_denied = True
             except Exception:
                 if not auto_bootstrap:
                     raise
+        if not auto_bootstrap and not self._explicit_token and (not self.token or auth_denied):
+            discovered = discover_board_alias(self.host, self.port, timeout=min(self.timeout, 1.5))
+            if discovered is not None:
+                info, _, alias_state = discovered
+                self.token = str(alias_state.get("token") or "")
+                alias_arch = info.get("arch") or alias_state.get("arch", "")
+                save_board_state(
+                    self.host,
+                    {
+                        "host": self.host,
+                        "port": self.port,
+                        "token": self.token,
+                        "arch": alias_arch,
+                        "remote_bin": alias_state.get("remote_bin", DEFAULT_REMOTE_BIN),
+                        "bin_sha256": alias_state.get("bin_sha256", ""),
+                    },
+                )
+                self._open_and_auth(timeout=self.timeout)
+                return
         if auto_bootstrap:
-            res = ensure_boardd(self.host, self.port, self.token, arch=self.arch)
+            res = ensure_boardd(
+                self.host,
+                self.port,
+                self.token if self._explicit_token else "",
+                arch=self.arch,
+            )
             self.token = res["token"]
             self.port = res["port"]
         self._open_and_auth(timeout=self.timeout)

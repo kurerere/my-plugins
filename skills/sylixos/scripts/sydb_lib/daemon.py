@@ -227,6 +227,7 @@ def _get_client_entry(state: _State, host: str, port: int, token: str, arch: str
         else:
             if token:
                 entry[1].token = token
+                entry[1]._explicit_token = True
             if arch:
                 entry[1].arch = arch
         return entry
@@ -253,11 +254,15 @@ def _acquire_client_entry(
             if elock.acquire(blocking=False):
                 if token:
                     ecli.token = token
+                    ecli._explicit_token = True
                 if arch:
                     ecli.arch = arch
                 return elock, ecli
         if len(pool) < _MAX_EXTRA_CLIENTS_PER_BOARD:
-            ecli = BoardClient(host, port, token or cli.token, arch=arch or cli.arch)
+            explicit = token if token else (cli.token if getattr(cli, "_explicit_token", False) else "")
+            ecli = BoardClient(host, port, explicit, arch=arch or cli.arch)
+            if not explicit and cli.token:
+                ecli.token = cli.token
             elock = threading.Lock()
             elock.acquire()
             pool.append((elock, ecli))
@@ -268,10 +273,35 @@ def _acquire_client_entry(
 
 def _drop_board_clients(state: _State, host: str, port: int, skip_cli: BoardClient | None = None) -> None:
     key = (host, port)
+    to_close: list[BoardClient] = []
     with state.mu:
-        state.clients.pop(key, None)
+        primary = state.clients.pop(key, None)
         extras = state.extra_clients.pop(key, [])
-    for _, ecli in extras:
+        drop_token = ""
+        if skip_cli is not None and getattr(skip_cli, "token", ""):
+            drop_token = str(skip_cli.token)
+        elif primary is not None and getattr(primary[1], "token", ""):
+            drop_token = str(primary[1].token)
+        to_close.extend(ecli for _, ecli in extras)
+        if drop_token:
+            for other_key, (_, ocli) in list(state.clients.items()):
+                if other_key[1] == port and getattr(ocli, "token", "") == drop_token:
+                    state.clients.pop(other_key, None)
+                    to_close.append(ocli)
+            for other_key, pool in list(state.extra_clients.items()):
+                if other_key[1] != port:
+                    continue
+                keep: list[tuple[threading.Lock, BoardClient]] = []
+                for elock, ecli in pool:
+                    if getattr(ecli, "token", "") == drop_token:
+                        to_close.append(ecli)
+                    else:
+                        keep.append((elock, ecli))
+                if keep:
+                    state.extra_clients[other_key] = keep
+                else:
+                    state.extra_clients.pop(other_key, None)
+    for ecli in to_close:
         if ecli is not skip_cli:
             try:
                 ecli.close()

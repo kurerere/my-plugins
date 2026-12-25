@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -122,16 +123,93 @@ def load_board_state(host: str) -> dict:
     return {}
 
 
+def _iter_board_states(exclude_host: str = "") -> list[tuple[str, Path, dict]]:
+    if not STATE_DIR.is_dir():
+        return []
+    excl_path = state_path(exclude_host) if exclude_host else None
+    rows: list[tuple[float, str, Path, dict]] = []
+    for p in STATE_DIR.glob("*.json"):
+        if p.name.startswith("."):
+            continue
+        if excl_path is not None and p == excl_path:
+            continue
+        try:
+            mtime = p.stat().st_mtime
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        sib_host = str(data.get("host") or p.stem)
+        if exclude_host and sib_host == exclude_host:
+            continue
+        rows.append((mtime, sib_host, p, data))
+    rows.sort(key=lambda item: item[0], reverse=True)
+    return [(sib_host, p, data) for _, sib_host, p, data in rows]
+
+
 def save_board_state(host: str, data: dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     p = state_path(host)
-    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    safe = host.replace(":", "_").replace("/", "_")
+    tmp = STATE_DIR / f".{safe}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _sync_alias_states(old_token: str, port: int, new_state: dict, exclude_host: str = "") -> None:
+    if not old_token:
+        return
+    for sib_host, _, sib_state in _iter_board_states(exclude_host=exclude_host):
+        if sib_state.get("port", DEFAULT_PORT) != port:
+            continue
+        if sib_state.get("token") != old_token:
+            continue
+        updated = dict(sib_state)
+        updated["host"] = sib_state.get("host") or sib_host
+        updated["port"] = port
+        updated["token"] = new_state["token"]
+        updated["arch"] = new_state.get("arch", updated.get("arch", ""))
+        updated["remote_bin"] = new_state.get("remote_bin", updated.get("remote_bin", DEFAULT_REMOTE_BIN))
+        updated["bin_sha256"] = new_state.get("bin_sha256", updated.get("bin_sha256", ""))
+        try:
+            save_board_state(updated["host"], updated)
+        except OSError:
+            pass
 
 
 def clear_board_state(host: str) -> None:
     p = state_path(host)
+    saved: dict = {}
     if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                saved = raw
+        except Exception:
+            saved = {}
         p.unlink()
+    tok = str(saved.get("token") or "")
+    port = saved.get("port", DEFAULT_PORT)
+    if not tok:
+        return
+    for _, sib_path, sib_state in _iter_board_states(exclude_host=host):
+        if sib_state.get("port", DEFAULT_PORT) != port:
+            continue
+        if sib_state.get("token") != tok:
+            continue
+        try:
+            sib_path.unlink()
+        except OSError:
+            pass
 
 
 def _send_with_auth(
@@ -202,6 +280,70 @@ def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) ->
         }
     except Exception:
         return None
+
+
+def _probe_boardd_with_candidates(
+    host: str,
+    port: int,
+    candidates: list[tuple[str, dict]],
+    timeout: float = 1.0,
+) -> tuple[dict, str, dict] | None:
+    deduped: list[tuple[str, str, dict]] = []
+    seen_tokens: set[str] = set()
+    for sib_host, sib_state in candidates:
+        tok = str(sib_state.get("token") or "")
+        if not tok or tok in seen_tokens:
+            continue
+        seen_tokens.add(tok)
+        deduped.append((tok, sib_host, sib_state))
+    if not deduped:
+        return None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        return None
+    try:
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        seq = 0
+        matched: tuple[str, dict] | None = None
+        for tok, sib_host, sib_state in deduped:
+            seq += 1
+            proto.send_frame(sock, proto.OP_AUTH, seq, proto.tlv_str(proto.TAG_TOKEN, tok))
+            _, flags, _, _ = proto.recv_frame(sock)
+            if not (flags & proto.FLAG_ERROR):
+                matched = (sib_host, sib_state)
+                break
+        if matched is None:
+            return None
+        seq += 1
+        proto.send_frame(sock, proto.OP_PING, seq, b"")
+        _, flags, _, payload = proto.recv_frame(sock)
+        if flags & proto.FLAG_ERROR:
+            return None
+        items = proto.decode_tlv(payload)
+        info = {
+            "version": proto.tlv_get_u32(items, proto.TAG_VERSION),
+            "arch": proto.tlv_get_str(items, proto.TAG_ARCH),
+            "pid": proto.tlv_get_u32(items, proto.TAG_PID),
+            "caps": proto.tlv_get_u32(items, proto.TAG_CAPS),
+        }
+        return info, matched[0], matched[1]
+    except Exception:
+        return None
+    finally:
+        sock.close()
+
+
+def discover_board_alias(host: str, port: int, timeout: float = 1.0) -> tuple[dict, str, dict] | None:
+    candidates = [
+        (sib_host, sib_state)
+        for sib_host, _, sib_state in _iter_board_states(exclude_host=host)
+        if sib_state.get("port", DEFAULT_PORT) == port and sib_state.get("token")
+    ]
+    if not candidates:
+        return None
+    return _probe_boardd_with_candidates(host, port, candidates, timeout=timeout)
 
 
 def _ftp_upload(host: str, user: str, password: str, local_path: Path, remote_path: str, timeout: float = 10.0) -> None:
@@ -283,6 +425,20 @@ def _build_telnet_prompt_re(login_resp: bytes) -> re.Pattern[bytes]:
     return re.compile(rb"(?:^|[\r\n])[^\r\n]{0,256}(?:#|\$|=>)[ \t]*\Z")
 
 
+def _build_telnet_bg_prompt_re(login_resp: bytes) -> re.Pattern[bytes]:
+    clean = _ANSI_CSI_BYTES_RE.sub(b"", login_resp)
+    text = clean.decode("utf-8", errors="replace")
+    last = text.replace("\r", "").split("\n")[-1].rstrip(" \t")
+    m = re.fullmatch(r"(\[[^:\]\r\n]+:)[^\r\n]*(\][#$>])", last)
+    if m:
+        pat = r"(?:^|[\r\n])" + re.escape(m.group(1)) + r"[^\r\n]*" + re.escape(m.group(2))
+        return re.compile(pat.encode("utf-8"))
+    if last and last[-1] in ("#", "$", ">"):
+        pat = r"(?:^|[\r\n])" + re.escape(last)
+        return re.compile(pat.encode("utf-8"))
+    return re.compile(rb"(?:^|[\r\n])[^\r\n]{0,256}(?:#|\$|=>)")
+
+
 @contextmanager
 def _telnet_session(host: str, user: str, password: str, timeout: float = 8.0):
     sock = socket.create_connection((host, 23), timeout=timeout)
@@ -322,10 +478,12 @@ def _telnet_session(host: str, user: str, password: str, timeout: float = 8.0):
         if any(pat in resp for pat in login_fail):
             raise RuntimeError("telnet login failed")
         cmd_prompt_re = _build_telnet_prompt_re(resp)
+        bg_prompt_re = _build_telnet_bg_prompt_re(resp)
 
         def run_cmd(cmd: str, wait: float = 4.0) -> str:
             sock.sendall((cmd + "\r\n").encode("utf-8"))
-            out = read_until(cmd_prompt_re, wait)
+            pat = bg_prompt_re if cmd.rstrip().endswith("&") else cmd_prompt_re
+            out = read_until(pat, wait)
             return out.decode("utf-8", errors="replace")
 
         yield run_cmd
@@ -560,8 +718,38 @@ def ensure_boardd(
         )
 
         old_info = probe_boardd(host, use_port, use_token, timeout=0.6 if (force or need_upgrade) else 1.0)
+        alias_host = ""
+        if old_info is None and not token:
+            discovered = discover_board_alias(host, use_port, timeout=0.6 if force else 1.0)
+            if discovered is not None:
+                old_info, alias_host, alias_state = discovered
+                use_token = str(alias_state.get("token") or "")
+                alias_arch = normalize_arch(old_info.get("arch", "")) or normalize_arch(alias_state.get("arch", ""))
+                alias_bin = str(alias_state.get("remote_bin") or remote_bin)
+                alias_sha = str(alias_state.get("bin_sha256") or "")
+                req_arch = normalize_arch(arch or os.environ.get("SYDB_ARCH", "") or alias_arch)
+                bin_path = boardd_bin or (repo_default_boardd(req_arch) if req_arch else None)
+                local_sha = local_boardd_sha256(bin_path) if bin_path is not None else ""
+                need_upgrade = bool(
+                    not force
+                    and local_sha
+                    and alias_sha
+                    and alias_sha != local_sha
+                )
+                saved = {
+                    "host": host,
+                    "port": use_port,
+                    "token": use_token,
+                    "arch": alias_arch,
+                    "remote_bin": alias_bin,
+                    "bin_sha256": alias_sha,
+                }
+                save_board_state(host, saved)
         if not force and not need_upgrade and old_info is not None:
-            return {"host": host, "port": use_port, "token": use_token, "bootstrapped": False, "info": old_info}
+            res = {"host": host, "port": use_port, "token": use_token, "bootstrapped": False, "info": old_info}
+            if alias_host:
+                res["reused_from"] = alias_host
+            return res
 
         if need_upgrade and old_info is not None and _probe_lease_active(host, use_port, use_token):
             return {
@@ -581,6 +769,7 @@ def ensure_boardd(
         if bin_path is None or not bin_path.is_file():
             raise FileNotFoundError(f"boardd binary not found: {bin_path}")
 
+        prev_token = use_token if old_info is not None else ""
         stage_swap = (force or need_upgrade) and old_info is not None
         upload_path = f"{remote_bin}.new"
         _ftp_upload(host, user, password, bin_path, upload_path)
@@ -613,19 +802,26 @@ def ensure_boardd(
             f"--idle-timeout {use_idle}&"
         )
         cmds = [f"rm -f {remote_bin}", f"mv {upload_path} {remote_bin}", f"chmod 755 {remote_bin}", launch]
+        launch_out = ""
+        info = None
         with _telnet_session(host, user, password) as run_cmd:
             cleaned_stale_pids = _cleanup_stale_boardd_in_session(run_cmd, remote_bin=remote_bin)
-            for cmd in cmds:
+            for cmd in cmds[:-1]:
                 run_cmd(cmd)
-
-        deadline = time.monotonic() + 5.0
-        info = None
-        while time.monotonic() < deadline:
-            info = probe_boardd(host, use_port, new_token, timeout=0.8)
-            if info is not None:
-                break
-            time.sleep(0.1)
+            launch_out = run_cmd(launch, wait=1.5)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                info = probe_boardd(host, use_port, new_token, timeout=0.8)
+                if info is not None:
+                    break
+                time.sleep(0.1)
         if info is None:
+            diag = _ANSI_CSI_STR_RE.sub("", launch_out or "").replace("\r", "").strip()
+            if diag:
+                diag_lines = [line.strip() for line in diag.splitlines() if line.strip()]
+                tail = " | ".join(diag_lines[-3:])[:240]
+                if tail:
+                    raise RuntimeError(f"boardd failed to become ready on {host}:{use_port}: {tail}")
             raise RuntimeError(f"boardd failed to become ready on {host}:{use_port}")
 
         detected_arch = normalize_arch(info.get("arch", "")) or use_arch
@@ -638,6 +834,8 @@ def ensure_boardd(
             "bin_sha256": local_sha,
         }
         save_board_state(host, state)
+        if prev_token:
+            _sync_alias_states(prev_token, use_port, state, exclude_host=host)
         return {
             "host": host,
             "port": use_port,
@@ -685,6 +883,13 @@ def reboot_and_wait(
 ) -> dict:
     user, password, saved, use_token, use_port = _resolve_board_conn(host, port, token, user, password)
     old_info = probe_boardd(host, use_port, use_token, timeout=1.0)
+    if old_info is None and not token:
+        discovered = discover_board_alias(host, use_port, timeout=1.0)
+        if discovered is not None:
+            old_info, _, alias_state = discovered
+            use_token = str(alias_state.get("token") or "")
+            if not saved:
+                saved = dict(alias_state)
     old_pid = int(old_info.get("pid", 0)) if old_info is not None else 0
     old_arch = (
         normalize_arch(arch)

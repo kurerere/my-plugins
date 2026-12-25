@@ -297,6 +297,140 @@ class TestSydbSkill(unittest.TestCase):
         self.assertTrue(st.stop_event.is_set())
         self.assertTrue(rpc.cancel_event.is_set())
 
+    def test_ensure_boardd_keeps_telnet_open_and_reuses_dual_ip_alias(self):
+        from contextlib import contextmanager
+
+        state = {"telnet_open": False, "seen": []}
+        probes = {"n": 0}
+
+        @contextmanager
+        def fake_session(host, user, password, timeout=8.0):
+            state["telnet_open"] = True
+            try:
+                yield lambda cmd, wait=4.0: "[root@sylixos:/root]# "
+            finally:
+                state["telnet_open"] = False
+
+        def fake_probe(host, port, token="", timeout=1.0):
+            probes["n"] += 1
+            if probes["n"] == 1:
+                return None
+            state["seen"].append(state["telnet_open"])
+            return {"version": 1, "arch": "arm64", "pid": 55, "caps": 0}
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "boardd-arm64"
+            fake_bin.write_bytes(b"bin")
+            with (
+                mock.patch.object(bootstrap, "STATE_DIR", Path(td)),
+                mock.patch.object(bootstrap, "probe_boardd", side_effect=fake_probe),
+                mock.patch.object(bootstrap, "_ftp_upload"),
+                mock.patch.object(bootstrap, "_telnet_session", side_effect=fake_session),
+                mock.patch.object(bootstrap.time, "sleep"),
+            ):
+                res = bootstrap.ensure_boardd("127.0.0.1", port=23987, token="tok1", boardd_bin=fake_bin, arch="arm64")
+        self.assertTrue(res["bootstrapped"])
+        self.assertEqual(state["seen"], [True])
+        self.assertFalse(state["telnet_open"])
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+        conns = []
+
+        def handle(conn):
+            authed = False
+            conn.settimeout(0.2)
+            try:
+                while not stop.is_set():
+                    try:
+                        op, _, seq, payload = proto.recv_frame(conn)
+                    except TimeoutError:
+                        continue
+                    except (OSError, ConnectionError):
+                        break
+                    items = proto.decode_tlv(payload)
+                    if op == proto.OP_AUTH:
+                        if proto.tlv_get_str(items, proto.TAG_TOKEN) == "tok-shared":
+                            authed = True
+                            proto.send_frame(conn, proto.OP_AUTH, seq, proto.tlv_i32(proto.TAG_STATUS, 0))
+                        else:
+                            proto.send_frame(
+                                conn,
+                                proto.OP_AUTH,
+                                seq,
+                                proto.tlv_i32(proto.TAG_STATUS, 13) + proto.tlv_str(proto.TAG_ERRMSG, "invalid token"),
+                                flags=proto.FLAG_ERROR,
+                            )
+                    elif op == proto.OP_PING and authed:
+                        resp = (
+                            proto.tlv_i32(proto.TAG_STATUS, 0)
+                            + proto.tlv_u32(proto.TAG_VERSION, 1)
+                            + proto.tlv_str(proto.TAG_ARCH, "arm64")
+                            + proto.tlv_u32(proto.TAG_PID, 321)
+                            + proto.tlv_u32(proto.TAG_CAPS, 0)
+                        )
+                        proto.send_frame(conn, proto.OP_PING, seq, resp)
+            finally:
+                conn.close()
+
+        def serve():
+            srv.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conns.append(c)
+                threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_bin = Path(td) / "boardd-arm64"
+                fake_bin.write_bytes(b"same")
+                sha = bootstrap.local_boardd_sha256(fake_bin)
+                with (
+                    mock.patch.object(bootstrap, "STATE_DIR", Path(td)),
+                    mock.patch.object(bootstrap, "_ftp_upload") as mock_ftp,
+                    mock.patch.object(bootstrap, "_telnet_session") as mock_tn,
+                ):
+                    bootstrap.save_board_state(
+                        "127.0.0.2",
+                        {
+                            "host": "127.0.0.2",
+                            "port": port,
+                            "token": "tok-shared",
+                            "arch": "arm64",
+                            "remote_bin": "/tmp/.sydb/boardd",
+                            "bin_sha256": sha,
+                        },
+                    )
+                    reused = bootstrap.ensure_boardd("127.0.0.1", port=port, boardd_bin=fake_bin, arch="arm64")
+                    self.assertFalse(reused["bootstrapped"])
+                    self.assertEqual(reused["reused_from"], "127.0.0.2")
+                    self.assertEqual(reused["info"]["pid"], 321)
+                    mock_ftp.assert_not_called()
+                    mock_tn.assert_not_called()
+                    bootstrap.clear_board_state("127.0.0.1")
+                    self.assertFalse(bootstrap.state_path("127.0.0.1").exists())
+                    self.assertFalse(bootstrap.state_path("127.0.0.2").exists())
+        finally:
+            stop.set()
+            srv.close()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

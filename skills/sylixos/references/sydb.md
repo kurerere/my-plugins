@@ -20,7 +20,7 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 - `daemon start | stop [--force] | status`：管理宿主侧 `hostd.sock` 池化守护；主连接被慢请求（如 `exec`/`shell`）占用时自动启用每板最多 4 条并发辅助连接以消除 `read`/`proc_status` 队头阻塞；仅对只读幂等请求（含 `read_many`）做重连重试并按总预算拆分单次尝试超时（默认 socket 超时 `30s`，可通过 `SYDB_TIMEOUT` 覆盖并透传给 `hostd`），不重放 `lease` 与写/执行/控制请求。`status` 返回 `active_rpcs`/`active_calls`；`stop` 在有在途 RPC 时默认拒绝停止并返回 `busy: true`（退出码 `1`，避免多会话共享 `hostd` 时误杀长任务），确需强停传 `--force`。CLI 断连、`stop --force` 或 `boardd shutdown` 会沿 `CLI -> hostd -> boardd` 传播取消并 `SIGKILL` 回收在途 `exec` 进程组。
 
 ### 文件、检索与追踪
-- `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要，返回 `{"count": N, "entries": [...]}` 对象格式。不存在的路径仍返回退出码 `0`，判存在性须检查各 `entries[i]["exists"]` 字段。
+- `stat <path...> [--crc32] [--sha256]`：批量查询存在性、类型、权限、大小、mtime 及可选摘要，返回 `{"count": N, "entries": [...]}` 对象格式。不存在的路径仍返回退出码 `0`，判存在性须检查各 `entries[i]["exists"]` 字段；仅对普通文件计算 `--crc32`/`--sha256`（非普通文件如 `/dev/container` 等字符设备跳过哈希），遇 SylixOS 独占设备 `stat` 返回 `EBUSY` 时自动回退 `lstat` 避免误报。
 - `ls <path> [--depth 1] [--glob PAT]`：递归列出目录项。
 - `read <path> [--offset N] [--len N] [--start-line N] [--end-line N] [--head N] [--tail N] [--max-bytes 262144] [--timeout SEC] [--retries 1]`：默认输出原始字节，`--json` 时按 UTF-8 替换解码。`--head N` 与 `--tail`/`--start-line`/`--end-line` 互斥；`--offset` 命中文件尾时板端零分配直接返回空响应，适合高频轮询。
 - `read <path> --follow [--interval 0.5] [--cursor FILE] [--max-polls 0] [--max-bytes 262144] [--timeout SEC] [--retries 1]`：基于 `stat`+`read` 与头部 SHA-256 指纹增量续读，自动检测日志截断/轮转并重置游标；遇瞬时超时/断连按 `--retries` 自动重连恢复；直连运行，支持 `Ctrl-C` 退出。

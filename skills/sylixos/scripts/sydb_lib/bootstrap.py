@@ -799,7 +799,7 @@ def ensure_boardd(
         launch = (
             f"{remote_bin} --port {use_port} --token {new_token} "
             f"--pidfile {remote_dir}/boardd.pid --self-dir {remote_dir} "
-            f"--idle-timeout {use_idle}&"
+            f"--idle-timeout {use_idle} 0</dev/null 1>/dev/null 2>/dev/null &"
         )
         cmds = [f"rm -f {remote_bin}", f"mv {upload_path} {remote_bin}", f"chmod 755 {remote_bin}", launch]
         launch_out = ""

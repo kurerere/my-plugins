@@ -300,14 +300,17 @@ class TestSydbSkill(unittest.TestCase):
     def test_ensure_boardd_keeps_telnet_open_and_reuses_dual_ip_alias(self):
         from contextlib import contextmanager
 
-        state = {"telnet_open": False, "seen": []}
+        state = {"telnet_open": False, "seen": [], "cmds": []}
         probes = {"n": 0}
 
         @contextmanager
         def fake_session(host, user, password, timeout=8.0):
             state["telnet_open"] = True
+            def run_cmd(cmd, wait=4.0):
+                state["cmds"].append(cmd)
+                return "[root@sylixos:/root]# "
             try:
-                yield lambda cmd, wait=4.0: "[root@sylixos:/root]# "
+                yield run_cmd
             finally:
                 state["telnet_open"] = False
 
@@ -332,6 +335,7 @@ class TestSydbSkill(unittest.TestCase):
         self.assertTrue(res["bootstrapped"])
         self.assertEqual(state["seen"], [True])
         self.assertFalse(state["telnet_open"])
+        self.assertTrue(any("0</dev/null 1>/dev/null 2>/dev/null &" in c for c in state["cmds"]))
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -15,7 +15,7 @@ toolchain = "acoinfo"          # 可选：逻辑工具链槽位名
 clang_bin = "/usr/bin/clang"   # 可选：省略时按 SYCC_CLANG_BIN > PATH 自动发现
 clangxx_bin = "/usr/bin/clang++"
 lld_bin = "/usr/bin/ld.lld"
-mold_bin = "/home/user/.local/bin/mold" # 可选：省略时按 SYCC_MOLD_BIN > SYLIXOS_MOLD > ~/.local/bin/mold > PATH 自动发现
+mold_bin = "/home/user/.local/bin/mold" # 可选：省略时按 SYCC_MOLD_BIN > ~/.local/bin/mold > PATH 自动发现
 
 [profiles.dev]                 # 可选：本机按 profile 覆写（沿工程 inherits 链生效）
 compiler = "clang"
@@ -50,7 +50,7 @@ X86_64 = "/path/to/vsoa-x86_64"
 
 - `toolchain_order`、`toolchain`、`[profiles.<name>]` 与 `[toolchains.<name>]` 均为可选项：`acoinfo` 是内置保留槽位名，指向 `compiler_root` / `extra_compiler_roots` / `PATH` 中的官方 ACOINFO GCC；自定义槽位通过 `root` + `dir_suffix` 或 `arch_dirs` 定位工具链，按架构未覆盖或槽位残缺时自动回退后续槽位直至 `acoinfo`。
 - `clang_bin` / `clangxx_bin` / `lld_bin` 省略时按 `SYCC_CLANG_BIN > PATH` 自动发现，并经 `clang -print-prog-name` 与同目录探查 `clang++`、`ld.lld`、`llvm-ar`、`llvm-ranlib`、`llvm-nm` 与 `LLVMgold.so`。
-- `mold_bin` 省略时按 `SYCC_MOLD_BIN > SYLIXOS_MOLD > ~/.local/bin/mold > PATH（mold/ld.mold） > /usr/local/bin/mold > /usr/bin/mold` 自动发现（防自循环校验）。
+- `mold_bin` 省略时按 `SYCC_MOLD_BIN > ~/.local/bin/mold > PATH（mold/ld.mold） > /usr/local/bin/mold > /usr/bin/mold` 自动发现（防自循环校验）。
 - `compiler`、`linker` 与 `toolchain_order` 在 `base` / `klib` / `bsp` 工程中自动忽略，内核工程固定使用原版 ACOINFO GCC + GNU `ld`。
 
 ## 工程配置（`.sycc/config.toml`）
@@ -73,8 +73,8 @@ out_dir = ".sycc/out"
 install_prefix = "/apps/demo-app"   # 单一真相源：联动 install、package 与 deploy 默认板端路径
 strip = false
 compiler = "gcc"                    # 可选：gcc | clang
-linker = "auto"                     # 可选：auto | gnu | lld
-toolchain = "gcc14"                 # 可选：仅允许逻辑槽位名（禁路径分隔符与绝对路径）
+linker = "auto"                     # 可选：auto | gnu | lld | mold
+toolchain = "acoinfo"               # 可选：仅允许逻辑槽位名（禁路径分隔符与绝对路径）
 
 [deploy]
 # 可选：dest = "/tmp/demo"、include = [...]、exclude = ["*.debug"]、files = [{ src = "...", dst = "/...", mode = "0755" }]
@@ -111,7 +111,7 @@ cmake_build_type = "Release"
 strip = true
 compiler = "clang"                  # 支持 inherits 继承与按 profile 覆写
 linker = "auto"
-toolchain = "gcc14"
+toolchain = "realevo-alt"
 [profiles.prod.cmake_defines]
 USE_LTO = "ON"
 
@@ -243,7 +243,7 @@ TARGET_BOARD = "{board}"
 
 ## 核心子命令
 
-应用/库/内核模块构建与环境类命令（`build`、`env`、`compile-db`、`cmake`、`run`）共用 profile 选项：`--platform <plat>`（别名 `--arch`，支持 `arm64`/`x64` 简写或 `sycc targets` 标准名）、`--base <base>`、`--profile <name>`（内置 `release|debug` 或命名 `[profiles.<name>]`）、`--mode user|ko`、`--compiler gcc|clang`、`--linker auto|gnu|lld`、`--toolchain <name>`（仅逻辑名）、`--dep-prefix <dir|alias>`（可重复）、`--allow-ko <ko>`（可重复）、`--out-dir <dir>`、`--no-ccache`。
+应用/库/内核模块构建与环境类命令（`build`、`env`、`compile-db`、`cmake`、`run`）共用 profile 选项：`--platform <plat>`（别名 `--arch`，支持 `arm64`/`x64` 简写或 `sycc targets` 标准名）、`--base <base>`、`--profile <name>`（内置 `release|debug` 或命名 `[profiles.<name>]`）、`--mode user|ko`、`--compiler gcc|clang`、`--linker auto|gnu|lld|mold`、`--toolchain <name>`（仅逻辑名）、`--dep-prefix <dir|alias>`（可重复）、`--allow-ko <ko>`（可重复）、`--out-dir <dir>`、`--no-ccache`。
 
 参数优先级：`CLI（--compiler / --linker / --toolchain / --base 等）> 环境变量（SYCC_BASE / SYCC_COMPILER / SYCC_LINKER / SYCC_TOOLCHAIN 等）> 工程 [profiles.<name>] > 工程 [build] / .sycc/config.toml > 本机 ~/.config/sycc/config.toml [profiles.<name>]（沿 inherits 链） > 本机顶层配置 > toolchain_order / 默认`。
 
@@ -256,7 +256,7 @@ sycc targets [--all] [--json]
 
 - `doctor` 检查：
   - 13 套交叉工具链（按 `toolchain_order` 展示生效版本、来源槽位、`origin` 与架构级回退状态），配置 `toolchain_order` 时额外运行 `toolchain-legacy` 核验 `base`/`klib`/`bsp` 所需原版 ACOINFO GCC 是否可用；
-  - 通过扫描 `cc1` 二进制中的 `ACOINFO_DOCKER_LICENSE` 精准区分商业版与自建开源版：仅对商业版强检物理实路径 `/compiler/` 与 `lcsproxy` SysV SHM `0x348651fe`（`lcs_type=server` 且检测到 `senseshield`/`virboxlcc` 时记 `INFO` 提示可安全卸载）；自建开源版豁免 `/compiler/` 路径校验，纯开源环境无 SHM 降级为 `INFO`；
+  - 通过扫描 `cc1` 二进制中的 `ACOINFO_DOCKER_LICENSE` 精准区分商业版与非商业版：仅对商业版强检物理实路径 `/compiler/` 与 `lcsproxy` SysV SHM `0x348651fe`（`lcs_type=server` 且检测到 `senseshield`/`virboxlcc` 时记 `INFO` 提示可安全卸载）；非商业版豁免 `/compiler/` 路径校验，无商业版工具链时无 SHM 降级为 `INFO`；
   - 一等架构零落盘 `cc1` 探针（`-x c -c - -o /dev/null`）；宿主机 `clang`、`ld.lld`、`LLVMgold.so`（`clang/llvm-gold`）、`llvm-ar`/`llvm-ranlib`/`llvm-nm`、可选 `mold` 链接器（`linker/mold`，配置了 `linker = "mold"` 时缺失报 `FAIL`）与 ARM64/X86_64 Clang 零落盘交叉编译探针；
   - `armory`（探测 `--json`/`--no-input`/`--dry-run` 能力）、`ccache`、CMake 版本与系统目录 `SylixOS*.cmake` 补丁残留、`dtc`、`strace` 以及本机 `[bases]` 和当前工程 `.sycc/config.toml`。
 - `targets` 默认列出各架构代表平台（`ARM64_GENERIC` 与 `X86_64` 为一等平台），`--all` 展开全部 64 条标准平台及 Armory 架构名映射。
@@ -421,7 +421,7 @@ sycc publish [armory.json|dir] [--platform <plat>...] [--base <base>] [--profile
 | `SYCC_NO_CCACHE=1` | 单次禁用 wrapper 内置 `ccache` |
 | `SYCC_QUIET_CCACHE_WARN=1` | 静默检测到外层 `CCACHE_DISABLE=1` 时的告警（优先移除外层 `CMAKE_*_COMPILER_LAUNCHER=ccache`） |
 | `SYCC_COMPILER` / `SYCC_LINKER` / `SYCC_CLANG_BIN` | 覆盖编译器后端（`gcc\|clang`）、链接器后端（`auto\|gnu\|lld\|mold`）与宿主机 `clang` 二进制路径（`base`/`klib`/`bsp` 显式设 `SYCC_COMPILER=clang` 或 `SYCC_LINKER=lld\|mold` 直接报错） |
-| `SYCC_MOLD_BIN` / `SYLIXOS_MOLD` | 指定真实 `mold` 可执行文件路径（优先级高于 `mold_bin` 与默认路径发现） |
+| `SYCC_MOLD_BIN` | 指定真实 `mold` 可执行文件路径（优先级高于 `mold_bin` 与默认路径发现） |
 | `SYCC_MOLD_NO_FALLBACK=1` | 禁用 GCC `ld-shim` 对 `-r -flto` 与 32 位仿真的自动回退 `ld.bfd` |
 | `SYCC_NO_APP_VERSION_SCRIPT=1` | 禁用 `ld.lld`/`mold` 用户态 App 自动注入的匿名导出表 |
 | `SYCC_NO_THINLTO_CACHE=1` | 禁用 `ld.lld`/`mold` Clang ThinLTO 自动挂载的 `--thinlto-cache-dir` / `-plugin-opt=cache-dir` |

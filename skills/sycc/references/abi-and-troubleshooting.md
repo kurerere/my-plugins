@@ -2,13 +2,13 @@
 
 ## 工具链识别、物理路径与许可证机制
 
-1. **商业版与自建开源版 `cc1` 精准识别**：
-   - `sycc` 扫描目标交叉工具链 `cc1` 二进制中是否包含 `ACOINFO_DOCKER_LICENSE` 标记，据此区分 ACOINFO 商业版（`acoinfo-commercial`）与自建开源版（`open-source`，如自建 GCC 14）。
+1. **商业版与非商业版 `cc1` 精准识别**：
+   - `sycc` 扫描目标交叉工具链 `cc1` 二进制中是否包含 `ACOINFO_DOCKER_LICENSE` 标记，据此区分 ACOINFO 商业版（`acoinfo-commercial`）与非商业版（`open-source`）。
 2. **ACOINFO 商业版 `cc1` 物理实路径 `/compiler/` 强校验**：
    - ACOINFO 商业版 `cc1` 启动时会解析 `/proc/<pid>/exe` 的物理路径，要求路径中包含 `/compiler/` 目录段（仅靠软链指向外部目录无法绕过，会直接报 `license invalid`）。
-   - 商业版交叉工具链必须物理安放在 `<root>/compiler/<toolchain-dir>`（如 `/opt/acoinfo/realevo-stream/compiler/aarch64-sylixos-toolchain`）。`sycc doctor` 自动校验已发现商业版 `cc1` 的 `canonicalize` 路径，并对一等架构执行零落盘编译探针（`-x c -c - -o /dev/null`）；**自建开源版 `cc1` 自动豁免 `/compiler/` 路径校验**。
+   - 商业版交叉工具链必须物理安放在 `<root>/compiler/<toolchain-dir>`（如 `/opt/acoinfo/realevo-stream/compiler/aarch64-sylixos-toolchain`）。`sycc doctor` 自动校验已发现商业版 `cc1` 的 `canonicalize` 路径，并对一等架构执行零落盘编译探针（`-x c -c - -o /dev/null`）；**非商业版 `cc1` 自动豁免 `/compiler/` 路径校验**。
 3. **`lcsproxy` SysV SHM `0x348651fe` 与 `senseshield`**：
-   - 商业版 `cc1` 通过 SysV 共享内存键 `0x348651fe`（可从 `/proc/sysvipc/shm` 核查）向 `lcsproxy` 验证授权；若该 SHM 段缺失，商业版交叉编译均会失败，需先排查 `systemctl status lcsproxy`（纯自建开源工具链环境下无 SHM 时 `sycc doctor` 降级为 `INFO`，不阻断）。
+   - 商业版 `cc1` 通过 SysV 共享内存键 `0x348651fe`（可从 `/proc/sysvipc/shm` 核查）向 `lcsproxy` 验证授权；若该 SHM 段缺失，商业版交叉编译均会失败，需先排查 `systemctl status lcsproxy`（无商业版工具链环境下无 SHM 时 `sycc doctor` 降级为 `INFO`，不阻断）。
    - 当 `/etc/lcsproxy/lcsproxy.conf` 中配置 `lcs_type = server` 时，授权经远端许可服务器获取，不依赖本地加密狗守护进程 `senseshield` / `virboxlcc`（`/tmp/senselinux_pipe`）；此模式下可安全卸载 `senseshield`，但**绝不可停止 `lcsproxy`**。
 
 ## 底层解耦机制
@@ -47,7 +47,7 @@
    - `env.sh`：供 Autotools / Make / GYP 使用，导出工具路径、`PKG_CONFIG_LIBDIR`、`SYCC_*`（含 `SYCC_COMPILER`/`SYCC_LINKER`/`SYCC_TOOLCHAIN_SOURCE`）与 `SYCC_DEP_*`，不污染 `CFLAGS`/`LDFLAGS` 或宿主 `BUILD_CC`/`CC_FOR_BUILD`。
 5. **多工具链槽位、架构级自动回退、防混编与内核隔离**：
    - **默认自动回退 vs 显式锁定**：未显式指定工具链时按 `~/.config/sycc/config.toml` 的 `toolchain_order` 顺序解析，未覆盖目标架构或缺少必需二进制的半成品槽位自动回退到后续槽位直至原版 `acoinfo`；通过 `--toolchain <name>`、`SYCC_TOOLCHAIN` 或工程 `toolchain`（仅逻辑名）显式指定槽位时，目标架构缺失或槽位不完整直接报错，不做静默降级。
-   - **Clang 共享 sysroot**：Clang 模式复用同一套架构回退解析出的 GCC sysroot，例如 ARM64 下 `toolchain_order = ["gcc14", "acoinfo"]` 时 Clang 自动使用 GCC 14 的 C++20/23 头文件与运行库。
+   - **Clang 共享 sysroot**：Clang 模式复用同一套架构回退解析出的 GCC sysroot，例如配置 `toolchain_order = ["realevo-alt", "acoinfo"]` 时，Clang 自动复用该槽位对应架构的头文件与运行库，未覆盖架构随回退切换回 `acoinfo`。
    - **防混编指纹隔离**：Profile 内容哈希、CMake 配置指纹（`.sycc-config.sha256` / `.sycc-toolchain.sha256`）与 staging 缓存键均纳入真实 `gcc`、`real_clang`、`real_lld`、`real_mold`、`llvm_gold_plugin` 规范路径、GCC 版本与工具链槽位信息，同 profile 切换编译器、链接器（`gnu` ↔ `lld` ↔ `mold`）或工具链槽位时自动清理过期构建目录并重配。
    - **`base`/`klib`/`bsp` 内核隔离**：三类内核工程强锁 `KernelLegacyOnly` 策略，自动忽略本机 `UserConfig` 的 `compiler`、`linker` 与 `toolchain_order`，固定走原版 ACOINFO GCC + GNU `ld`；若在 CLI、环境变量或工程配置中显式指定 Clang、`ld.lld`、`mold` 或自定义工具链槽位，直接报错拦截。
    - **GCC 主版本高于 Base `libstdc++.so` 预警**：当解析出的工具链 GCC 主版本高于目标 Base `libstdc++.so` 的 GCC 主版本且未传入 `-static-libstdc++` 时，输出明确告警，提示在旧 Base 上动态链接 C++20/23 或 `_GLIBCXX_ASSERTIONS` 可能缺少板端运行时符号。
@@ -67,7 +67,7 @@
 
 - **编译宏边界**：全架构编译期强制注入 `-fsigned-char -fno-short-enums`，绝不私自注入 `_GNU_SOURCE` 或 `LWIP_POSIX_SOCKETS_IO_NAMES=0`，需要时由项目配置显式传入。
 - **App 与 `.so` 链接差异**：用户态 App 必须保持 `-Wl,-shared -fPIC -shared`（严禁切 `-pie`，否则内核直供符号会坍塌为 `R_*_NONE` 导致实板 `SIGILL`）、链接 `libvpmpdm.so` 且 `.dynsym` 导出 `main`；上游开启 `-fvisibility=hidden` 时，`sycc` wrapper 会在临时副本中自动提升 `main` 可见性（不修改原 `.o`，脱离 `sycc` 手工构建时需为 `main` 标注 `__attribute__((visibility("default")))`）；共享库 `.so` 严禁链接 `libvpmpdm.so`。
-- **静态 C++ 运行时与 GCC 14 兼容旧 Base**：`-static-libstdc++` / `-static-libgcc`（CLI 或 profile `ldflags`）由 wrapper 原生接管，按 `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -ldsohandle -lcextern`（及静态 `libgcc`）顺序闭合符号，并在默认系统库链接段启用 `--as-needed`（App 的 `-lvpmpdm` 保持 `--no-as-needed`）避免冗余 `DT_NEEDED`。当工具链 GCC 主版本高于板端 Base `libstdc++.so`（如 GCC 14 搭配 GCC 10 Base）且使用 C++20/23 特性时，为目标添加 `-static-libstdc++` 避免板端缺符号，同时避免同一进程内混用静态与动态 `libstdc++`。x86-64 下对已 strip 且静态链接 `libstdc++` 的产物做 80-bit `long double` 扫描可能降级为告警，应在 strip 前运行 `sycc verify`（`sycc package` 已自动覆盖 strip 前/后检查）。
+- **静态 C++ 运行时与跨 GCC 版本兼容旧 Base**：`-static-libstdc++` / `-static-libgcc`（CLI 或 profile `ldflags`）由 wrapper 原生接管，按 `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -ldsohandle -lcextern`（及静态 `libgcc`）顺序闭合符号，并在默认系统库链接段启用 `--as-needed`（App 的 `-lvpmpdm` 保持 `--no-as-needed`）避免冗余 `DT_NEEDED`。当工具链 GCC 主版本高于板端 Base `libstdc++.so` 且使用 C++20/23 特性时，为目标添加 `-static-libstdc++` 避免板端缺符号，同时避免同一进程内混用静态与动态 `libstdc++`。x86-64 下对已 strip 且静态链接 `libstdc++` 的产物做 80-bit `long double` 扫描可能降级为告警，应在 strip 前运行 `sycc verify`（`sycc package` 已自动覆盖 strip 前/后检查）。
 - **Clang 与 LLD 链接避坑**：`csky`/`sw64` 上游 LLVM 不支持，必须使用 GCC；`base`/`klib`/`bsp` 严禁切 Clang 或自定义 GCC 槽位。Clang 下启用 `-flto`/`-flto=thin` 或 `--linker lld` 时务必通过 `sycc` wrapper 链接，切勿手工移除 `--apply-dynamic-relocs`/`--no-rosegment`/`-z norelro`/`--pack-dyn-relocs=none`/`-mllvm -emulated-tls` 或在旧版缺失 `.ctors`/`.dtors` 0 终结符的 `crtend.o` 上跳过 `crtend0.o`，否则真机动态加载或 `_init()` 阶段易触发崩溃或 `SIGILL`。
 - **禁止叠加外层 `ccache`**：wrapper 已内置驱动 `ccache` 并自动注入 `CCACHE_BASEDIR` 支持跨 worktree 命中，同时自动跳过探针与 `CMakeScratch/TryCompile-`；不要在 CMake 或环境中额外叠加 `CMAKE_C_COMPILER_LAUNCHER=ccache` / `CMAKE_CXX_COMPILER_LAUNCHER=ccache`，否则外层看不到 wrapper 展开后的 ABI/Base 标志，易造成跨 Base 陈旧误命中并因 `CCACHE_DISABLE=1` 迫使内层跳过。
 - **同名头依赖冲突隔离**：同时引入 OpenSSL / BoringSSL 等存在同名头文件的依赖时，将局部依赖设为 `scope = "scoped"`（或 `[deps.scoped_prefixes]`），在对应 CMake target 中引用 `SYCC_DEP_<ALIAS>_{ROOT,INCLUDE_DIR,LIB_DIR}`（调用 `find_library`/`find_path` 时须加 `NO_CMAKE_FIND_ROOT_PATH`），避免全局 `-isystem` 污染且自动保留 `verify`/`package` 符号闭包。

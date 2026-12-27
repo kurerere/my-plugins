@@ -41,7 +41,7 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 ## 高频硬约束
 
 - **工具链物理路径与授权**：ACOINFO 商业版 GCC（`cc1` 含 `ACOINFO_DOCKER_LICENSE`）物理实路径必须包含 `/compiler/`（软链无法绕过校验），`lcs_type = server` 时可卸载 `senseshield` 但不可停止 `lcsproxy`（SysV SHM `0x348651fe`）；非商业版 `cc1` 由 `sycc doctor` 自动识别并豁免 `/compiler/` 路径与 SHM 报错。
-- **内核工程严禁使用 Clang、非 GNU 链接器或自定义工具链**：`base` / `klib` / `bsp` 工程严禁使用 Clang、`ld.lld`、`mold` 或自定义/新 GCC 工具链槽位——全局 `~/.config/sycc/config.toml` 的 `compiler`、`linker` 与 `toolchain_order` 在内核工程中自动忽略并固定走原版 ACOINFO GCC + GNU `ld`；CLI（`--compiler clang` / `--linker lld|mold` / `--toolchain`）、环境变量或工程配置显式指定时直接报错拦截。
+- **内核工程严禁使用 Clang、非 GNU 链接器或自定义工具链**：`base` / `klib` / `bsp` 工程严禁使用 Clang、`ld.lld`、`mold` 或自定义工具链槽位——全局 `~/.config/sycc/config.toml` 的 `compiler`、`linker` 与 `toolchain_order` 在内核工程中自动忽略并固定走原版 ACOINFO GCC + GNU `ld`；CLI（`--compiler clang` / `--linker lld|mold` / `--toolchain`）、环境变量或工程配置显式指定时直接报错拦截。
 - **Clang 交叉编译、链接器矩阵（GNU `ld` / `ld.lld` / `mold`）与多工具链回退**：
   - **链接器支持矩阵**：GCC 模式支持 `gnu`/`mold`（默认 `auto` -> `gnu`，显式 `--linker lld` 报错）；Clang 模式支持 `gnu`/`lld`/`mold`（默认 `auto` -> 优先 `lld`，SPARC32 或缺失 `ld.lld` 时回退 `gnu`，同时支持 `-fuse-ld=mold|lld|bfd`）。
   - **Clang 覆盖与优化**：覆盖 11 架构（`csky`/`sw64` 不支持），直接复用解析出的官方 SylixOS GCC sysroot（头、`libstdc++`、CRT、`libgcc`）；`ld.lld` 与 `mold` 链接后复用 `verify-index.json` 执行毫秒级强未定义符号校验（缺失立即删产物并报错，`SYCC_NO_LINK_SYMCHECK=1` 临时关闭）；用户态 App 默认注入匿名导出表（仅导出运行时入口与 ABI 符号及动态 `libstdc++` 可替换分配器，零 `.gnu.version*`）；LTO 链接期透传 `-O*`/`-flto=<N|auto>` 并启用 ThinLTO cache；官方 `crtend.o` 缺失 `.ctors`/`.dtors` 0 终结符时自动按需生成并注入 `crtend0.o`；同 profile 切换编译器/链接器/工具链自动清理旧 CMake 缓存。
@@ -59,4 +59,4 @@ description: SylixOS 交叉编译工具集 sycc 的脚手架创建、项目接�
 | 主题 | 参考 |
 | --- | --- |
 | 本机与工程 `.sycc/config.toml` 字段表（含 Clang/Linker 与多工具链槽位）、全部子命令（`create`/`init`/`migrate`/`device`/`deploy`/`doctor`/`base`/`klib`/`bsp`/`build`/`env`/`compile-db`/`dep`/`verify`/`package`/`publish`）、板端部署视图与环境变量排错 | [config-and-cli.md](references/config-and-cli.md) |
-| 底层机制（商业/开源 `cc1` 识别与 `lcsproxy` SHM、多工具链架构回退与内核隔离、Clang/LLD 接管与 `crtend0.o`、双层 Base 元数据与只读探针缓存、`BasePassthrough` multilib 补齐、`libstdc++.so` emutls 与版本预警、`--base-self-check` 规则）与 SylixOS ABI 避坑点 | [abi-and-troubleshooting.md](references/abi-and-troubleshooting.md) |
+| 底层机制（商业版/非商业版 `cc1` 识别与 `lcsproxy` SHM、多工具链架构回退与内核隔离、Clang/LLD 接管与 `crtend0.o`、双层 Base 元数据与只读探针缓存、`BasePassthrough` multilib 补齐、`libstdc++.so` emutls 与版本预警、`--base-self-check` 规则）与 SylixOS ABI 避坑点 | [abi-and-troubleshooting.md](references/abi-and-troubleshooting.md) |

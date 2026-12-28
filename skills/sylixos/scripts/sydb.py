@@ -220,6 +220,10 @@ def _emit_cmd_output(res: dict, as_json: bool) -> None:
         sys.stderr.write(res["stderr"])
 
 
+def _target_has_json_flag(argv: list[str]) -> bool:
+    return len(argv) > 1 and "--json" in argv[1:]
+
+
 def _add_gdb_common_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--elf", required=True)
     subparser.add_argument("--pid", type=int)
@@ -239,7 +243,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--arch", default=os.environ.get("SYDB_ARCH", ""))
     parser.add_argument("--workspace", default=os.environ.get("SYDB_WORKSPACE", ""))
     parser.add_argument("--direct", action="store_true")
-    parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output (must precede '--' and target command for exec/proc spawn)",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("ping")
@@ -386,7 +394,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--timeout", type=float, default=120.0)
     p_sync.add_argument("--batch-files", type=int, default=256)
 
-    p_exec = sub.add_parser("exec")
+    p_exec = sub.add_parser(
+        "exec",
+        epilog="Global options such as --json must appear before '--' and the target command; arguments after '--' are passed verbatim to the target process.",
+    )
     p_exec.add_argument("--cwd", default="")
     p_exec.add_argument("--env", action="append", default=[])
     p_exec.add_argument("--timeout", type=int, default=30000)
@@ -401,7 +412,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_proc = sub.add_parser("proc")
     psub = p_proc.add_subparsers(dest="proc_cmd", required=True)
-    p_pspawn = psub.add_parser("spawn")
+    p_pspawn = psub.add_parser(
+        "spawn",
+        epilog="Global options such as --json must appear before '--' and the target command; arguments after '--' are passed verbatim to the target process.",
+    )
     p_pspawn.add_argument("--cwd", default="")
     p_pspawn.add_argument("--env", action="append", default=[])
     p_pspawn.add_argument("--log", default="")
@@ -981,6 +995,17 @@ def _dispatch(args) -> int:
             exec_kw["stack_size"] = exec_stack
         res = call_board("exec_cmd", **exec_kw)
         _emit_cmd_output(res, args.json)
+        if not args.json and res.get("vproc_sigkill_ambiguous") and res.get("go_elf") and res.get("warning"):
+            if res["stderr"] and not res["stderr"].endswith("\n"):
+                sys.stderr.write("\n")
+            sys.stderr.write(f"[sydb warning] {res['warning']}\n")
+        if _target_has_json_flag(argv) and (args.json or res["exit_code"] != 0):
+            if not args.json and res["stderr"] and not res["stderr"].endswith("\n"):
+                sys.stderr.write("\n")
+            sys.stderr.write(
+                "[sydb hint] '--json' appeared after '--' or the target command and was passed to the target process, "
+                "not sydb; place '--json' before 'exec'/'--' for sydb JSON output.\n"
+            )
         return res["exit_code"] if 0 <= res["exit_code"] < 256 else 1
     if args.cmd == "shell":
         res = call_board(
@@ -1007,6 +1032,11 @@ def _dispatch(args) -> int:
             }
             if spawn_stack > 0:
                 spawn_kw["stack_size"] = spawn_stack
+            if _target_has_json_flag(argv):
+                sys.stderr.write(
+                    "[sydb warning] '--json' appeared after '--' or the target command and is passed to the target process, "
+                    "not sydb; place '--json' before 'proc'/'--' for sydb JSON output.\n"
+                )
             _emit(call_board("proc_spawn", **spawn_kw), args.json)
             return 0
         if args.proc_cmd == "status":

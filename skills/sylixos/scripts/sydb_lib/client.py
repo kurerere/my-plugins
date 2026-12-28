@@ -1040,6 +1040,46 @@ class BoardClient:
         if max_bytes > 0:
             p += proto.tlv_u32(proto.TAG_MAX_BYTES, max_bytes)
 
+    def _apply_exit_meta(self, res: dict, items: list[tuple[int, bytes]], alive: bool = False) -> None:
+        if alive:
+            return
+        if res["exit_code"] == -1 and res["signal"] > 0:
+            res["exit_code"] = 128 + res["signal"]
+        raw_v = proto.tlv_first(items, proto.TAG_RAW_STATUS)
+        raw_status: int | None = None
+        if raw_v is not None and len(raw_v) == 4:
+            raw_status = struct.unpack(">i", raw_v)[0]
+            res["raw_status"] = raw_status
+        exit_flags = proto.tlv_get_u32(items, proto.TAG_EXIT_FLAGS, 0)
+        if exit_flags & proto.EXIT_FLAG_RECOVERED:
+            res["exit_status_recovered"] = True
+            if raw_status is not None:
+                res["raw_exit_code"] = raw_status & 0xFF
+                res["raw_signal"] = (raw_status >> 8) & 0xFF
+            if exit_flags & proto.EXIT_FLAG_GO_ELF:
+                res["go_elf"] = True
+        elif exit_flags & proto.EXIT_FLAG_SIGKILL_AMBIGUOUS:
+            res["vproc_sigkill_ambiguous"] = True
+            if raw_status is not None:
+                res["raw_exit_code"] = raw_status & 0xFF
+                res["raw_signal"] = (raw_status >> 8) & 0xFF
+            is_go = bool(exit_flags & proto.EXIT_FLAG_GO_ELF)
+            res["go_elf"] = is_go
+            if is_go:
+                res["warning"] = (
+                    "raw_status=0x0901 is ambiguous on SylixOS under LW_VPROC_EXIT_FORCE "
+                    "(Go runtime forces it): could be exit(1) (including SIGTERM mapped to exit(1)) "
+                    "with SIGKILL signal taint from worker teardown, or a real external SIGKILL."
+                )
+            else:
+                res["warning"] = (
+                    "raw_status=0x0901 is ambiguous on SylixOS under LW_VPROC_EXIT_FORCE: "
+                    "could be exit(1) with SIGKILL signal taint from worker teardown, "
+                    "or a real external SIGKILL."
+                )
+        elif exit_flags & proto.EXIT_FLAG_GO_ELF:
+            res["go_elf"] = True
+
     def exec_cmd(
         self,
         argv: list[str],
@@ -1064,7 +1104,7 @@ class BoardClient:
             p += proto.tlv_u32(proto.TAG_STACK_SIZE, stk)
         self._add_filter(p, grep, ignore_case, head_lines, tail_lines, max_bytes)
         items = self._call(proto.OP_EXEC, bytes(p), timeout=max(self.timeout, timeout_ms / 1000.0 + 10.0))
-        return {
+        res = {
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
             "exit_code": proto.tlv_get_i32(items, proto.TAG_EXIT_CODE),
             "signal": proto.tlv_get_i32(items, proto.TAG_SIGNAL),
@@ -1075,6 +1115,8 @@ class BoardClient:
             "stderr": (proto.tlv_first(items, proto.TAG_STDERR) or b"").decode("utf-8", errors="replace"),
             "elapsed_us": proto.tlv_get_u64(items, proto.TAG_ELAPSED_US),
         }
+        self._apply_exit_meta(res, items, alive=False)
+        return res
 
     def shell_cmd(
         self,
@@ -1123,13 +1165,15 @@ class BoardClient:
         out = []
         for raw in proto.tlv_all(items, proto.TAG_ENTRY):
             ei = proto.decode_tlv(raw)
-            out.append({
+            entry = {
                 "pid": proto.tlv_get_u32(ei, proto.TAG_PID),
                 "alive": bool(proto.tlv_get_u8(ei, proto.TAG_ALIVE)),
                 "exit_code": proto.tlv_get_i32(ei, proto.TAG_EXIT_CODE, -1),
                 "signal": proto.tlv_get_i32(ei, proto.TAG_SIGNAL),
                 "cmd": proto.tlv_get_str(ei, proto.TAG_CMD),
-            })
+            }
+            self._apply_exit_meta(entry, ei, alive=entry["alive"])
+            out.append(entry)
         return out
 
     def proc_kill(self, pid: int, sig: int | str = 15, match: str = "", pgroup: bool = False) -> dict:

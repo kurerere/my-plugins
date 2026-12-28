@@ -435,6 +435,49 @@ class TestSydbSkill(unittest.TestCase):
                     pass
             th.join(timeout=2.0)
 
+    def test_exit_status_recovery_and_json_after_ddash_hint(self):
+        cli = client_mod.BoardClient("127.0.0.1", 23987)
+        rec = (
+            proto.tlv_u32(proto.TAG_PID, 50)
+            + proto.tlv_i32(proto.TAG_EXIT_CODE, 0)
+            + proto.tlv_i32(proto.TAG_SIGNAL, 0)
+            + proto.tlv_i32(proto.TAG_RAW_STATUS, 0x0900)
+            + proto.tlv_u32(proto.TAG_EXIT_FLAGS, proto.EXIT_FLAG_RECOVERED | proto.EXIT_FLAG_GO_ELF)
+        )
+        cli._call = lambda op, p=b"", timeout=None: proto.decode_tlv(rec)
+        er = cli.exec_cmd(["/tmp/goapp"])
+        self.assertEqual((er["exit_code"], er["signal"], er["raw_status"]), (0, 0, 0x0900))
+        self.assertTrue(er["exit_status_recovered"])
+        self.assertTrue(er["go_elf"])
+
+        ent_legacy = (
+            proto.tlv_u32(proto.TAG_PID, 51)
+            + proto.tlv_u8(proto.TAG_ALIVE, 0)
+            + proto.tlv_i32(proto.TAG_EXIT_CODE, -1)
+            + proto.tlv_i32(proto.TAG_SIGNAL, 9)
+            + proto.tlv_i32(proto.TAG_RAW_STATUS, 0x0901)
+            + proto.tlv_u32(proto.TAG_EXIT_FLAGS, proto.EXIT_FLAG_SIGKILL_AMBIGUOUS | proto.EXIT_FLAG_GO_ELF)
+            + proto.tlv_str(proto.TAG_CMD, "/tmp/goapp")
+        )
+        cli._call = lambda op, p=b"", timeout=None: proto.decode_tlv(proto.tlv_raw(proto.TAG_ENTRY, ent_legacy))
+        pr = cli.proc_status(51)[0]
+        self.assertEqual((pr["exit_code"], pr["signal"]), (137, 9))
+        self.assertTrue(pr["vproc_sigkill_ambiguous"])
+        self.assertTrue(pr["go_elf"])
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=True),
+            mock.patch.object(sydb_cli, "daemon_call", return_value={"ok": True, "data": {"pid": 7}}),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", err),
+        ):
+            rc = sydb_cli.main(["--board", "1.2.3.4", "--json", "proc", "spawn", "--", "/tmp/vm", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue()), {"pid": 7})
+        self.assertIn("[sydb warning]", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

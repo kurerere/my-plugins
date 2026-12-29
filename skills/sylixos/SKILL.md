@@ -1,6 +1,6 @@
 ---
 name: sylixos
-description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。负责板端命令执行、.ko 模块加载（modulereg）、日志/内核探针与调试排障（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、串口与远程 GDB、AcoHub 与离线手册检索、C/C++ API 移植与平台差异、旧 RealEvo-Stream 工程兼容（rl-*）、FAT32 启动盘排查与 Armory 软件包检索和远端安装。不覆盖新建 SylixOS 工程（sycc create）、应用/库/.ko 交叉构建（sycc build --platform ...）、构建产物原生 FTP 部署上传（sycc deploy --device ...）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、.rlproject 迁移及基于 .sycc/ 的 Armory 打包发布（优先使用独立的 sycc 技能，两者零互相依赖）。
+description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任务。负责板端命令执行、.ko 模块加载（modulereg）、日志/内核探针与调试排障（arm64 与 x86-64 优先 sydb，其他架构或受限场景回退 Telnet/FTP）、串口（含 Ctrl-X/0x18 串口热复位）与远程 GDB、AcoHub 与离线手册检索、C/C++ API 移植与平台差异、旧 RealEvo-Stream 工程兼容（rl-*）、FAT32 启动盘排查与 Armory 软件包检索和远端安装。不覆盖新建 SylixOS 工程（sycc create）、应用/库/.ko 交叉构建（sycc build --platform ...）、构建产物原生 FTP 部署上传（sycc deploy --device ...）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、.rlproject 迁移及基于 .sycc/ 的 Armory 打包发布（优先使用独立的 sycc 技能，两者零互相依赖）。
 ---
 
 # SylixOS
@@ -9,7 +9,7 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 
 | 任务 | 参考 |
 | --- | --- |
-| 板卡操作、文件传输、目标 Shell 与串口代理（arm64/x86-64 优先 `sydb`，Telnet/FTP 备用） | [board.md](references/board.md) |
+| 板卡操作、文件传输、目标 Shell 与串口代理/热复位（arm64/x86-64 优先 `sydb`，Telnet/FTP 备用） | [board.md](references/board.md) |
 | `sydb` 完整子命令参数与只读内核探针（`kprobe`） | [sydb.md](references/sydb.md) |
 | 文档与手册检索（AcoHub / 本地离线） | [docs.md](references/docs.md) |
 | C/C++ 移植工作流、多架构适配、平台 API 与内核差异 | [porting.md](references/porting.md) |

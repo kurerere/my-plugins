@@ -478,6 +478,156 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {"pid": 7})
         self.assertIn("[sydb warning]", err.getvalue())
 
+    def test_serial_ctrl_x_reset_and_reboot_serial(self):
+        sent_payloads = []
+        mode = {"kind": "ok"}
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+        conns = []
+
+        def handle(c):
+            c.settimeout(0.1)
+            if mode["kind"] == "iac":
+                c.sendall(bytes([255, 251, 1, 255, 251, 3]))
+            while not stop.is_set():
+                try:
+                    data = c.recv(256)
+                    if not data:
+                        break
+                    sent_payloads.append(data)
+                    if data == b"\x18":
+                        if mode["kind"] == "ok":
+                            c.sendall(b"kernel rebooting...\r\n")
+                        elif mode["kind"] == "container":
+                            c.sendall(b"Can not reboot in container!\r\n")
+                        elif mode["kind"] == "wait_miss":
+                            c.sendall(b"kernel rebooting...\r\n")
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+
+        def serve():
+            srv.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conns.append(c)
+                threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        try:
+            hub = SerialHub("127.0.0.1", port, reconnect_delay=0.1)
+            hub.start(timeout=2.0)
+            try:
+                out = hub.reset(timeout=1.5)
+                self.assertEqual(b"".join(sent_payloads), b"\x18")
+                self.assertEqual(out, "kernel rebooting...\n")
+                self.assertEqual(hub.reset(timeout=0.0), "")
+                mode["kind"] = "container"
+                with self.assertRaisesRegex(RuntimeError, "Can not reboot in container!"):
+                    hub.reset(timeout=1.5)
+                mode["kind"] = "wait_miss"
+                with self.assertRaisesRegex(TimeoutError, r"tail=.*kernel rebooting"):
+                    hub.reset(wait_for="login:", timeout=0.2)
+            finally:
+                hub.stop()
+
+            mode["kind"] = "iac"
+            hub_iac = SerialHub("127.0.0.1", port, reconnect_delay=0.1)
+            hub_iac.start(timeout=2.0)
+            try:
+                with self.assertRaisesRegex(TimeoutError, "only telnet IAC negotiation"):
+                    hub_iac.reset(timeout=0.15)
+            finally:
+                hub_iac.stop()
+        finally:
+            stop.set()
+            srv.close()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            th.join(timeout=2.0)
+
+        p = sydb_cli.build_parser()
+        a_rbs = p.parse_args(sydb_cli._hoist_global_opts(["reboot", "--serial", "127.0.0.1:2000", "--board", "1.2.3.4", "--json"]))
+        self.assertEqual((a_rbs.board, a_rbs.json, a_rbs.serial), ("1.2.3.4", True, "127.0.0.1:2000"))
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as ctx:
+                p.parse_args(["--board", "1.2.3.4", "reboot", "--power-cmd", "echo ok", "--serial", "127.0.0.1:2000"])
+            self.assertEqual(ctx.exception.code, 2)
+
+        class FakeResetHub:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def reset(self, wait_for="", timeout=3.0, clean=True):
+                return "kernel rebooting...\n"
+
+        out_cli = io.StringIO()
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=True),
+            mock.patch.object(
+                sydb_cli,
+                "daemon_call",
+                return_value={"ok": True, "signal": "ctrl-x", "byte": "0x18", "data": "kernel rebooting...\n"},
+            ),
+            mock.patch("sys.stdout", out_cli),
+        ):
+            self.assertEqual(sydb_cli.main(["--json", "serial", "reset", "127.0.0.1:2000"]), 0)
+        self.assertEqual(json.loads(out_cli.getvalue())["byte"], "0x18")
+
+        out_direct = io.StringIO()
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=False),
+            mock.patch.object(sydb_cli, "_direct_serial", return_value=FakeResetHub()),
+            mock.patch("sys.stdout", out_direct),
+        ):
+            self.assertEqual(sydb_cli.main(["serial", "reset", "127.0.0.1:2000"]), 0)
+        self.assertEqual(out_direct.getvalue(), "kernel rebooting...\n")
+
+        with (
+            mock.patch.object(bootstrap, "load_board_state", return_value={}),
+            mock.patch.object(bootstrap, "probe_boardd", return_value={"pid": 10, "arch": "arm64"}),
+            mock.patch.object(bootstrap, "_tcp_port_open", side_effect=[True, False, True]),
+            mock.patch.object(
+                bootstrap,
+                "ensure_boardd",
+                return_value={
+                    "host": "10.0.0.1",
+                    "port": 23987,
+                    "token": "t2",
+                    "arch": "arm64",
+                    "bootstrapped": True,
+                    "info": {"pid": 20, "arch": "arm64"},
+                },
+            ),
+            mock.patch.object(bootstrap.time, "sleep"),
+        ):
+            rb_res = bootstrap.reboot_and_wait(
+                "10.0.0.1",
+                wait_ready=15.0,
+                serial_target="127.0.0.1:2000",
+                serial_reset_fn=lambda t, to: "kernel rebooting...\n",
+            )
+        self.assertEqual(rb_res["new_pid"], 20)
+        self.assertEqual(rb_res["reset_method"], "serial_ctrl_x")
+        self.assertEqual(rb_res["serial_output"], "kernel rebooting...\n")
+
 
 if __name__ == "__main__":
     unittest.main()

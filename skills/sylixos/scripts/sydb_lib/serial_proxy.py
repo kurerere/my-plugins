@@ -14,6 +14,9 @@ OPT_BINARY = 0
 OPT_ECHO = 1
 OPT_SGA = 3
 
+CTRL_X = b"\x18"
+_CONTAINER_REBOOT_DENIED = "Can not reboot in container!"
+
 
 class TelnetFilter:
     def __init__(self, send_cb=None, refuse_all: bool = False):
@@ -205,7 +208,16 @@ class SerialHub:
             return "\n".join(parts[-lines:])
         return text
 
-    def send(self, command: str, wait_for: str = "#", timeout: float = 3.0, clean: bool = True) -> str:
+    def _send_payload(
+        self,
+        payload: bytes,
+        wait_for: str = "",
+        timeout: float = 3.0,
+        clean: bool = True,
+        strict_wait: bool = False,
+        op_name: str = "serial send",
+        abort_marker: str = "",
+    ) -> str:
         with self._write_mu:
             with self._buf_mu:
                 start_total = self._total_bytes
@@ -213,7 +225,6 @@ class SerialHub:
             s = self._sock
             if s is None or not self._connected:
                 raise RuntimeError("serial not connected")
-            payload = (command + "\r\n").encode("utf-8")
             s.sendall(payload)
 
             def _snapshot() -> tuple[str, int, int, int, int, bool, str]:
@@ -238,18 +249,49 @@ class SerialHub:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 recent, clean_delta, _, _, _, _, _ = _snapshot()
+                if abort_marker and clean_delta > 0 and abort_marker in recent:
+                    raise RuntimeError(f"{op_name} rejected by target: {abort_marker}")
                 if wait_for and clean_delta > 0 and wait_for in recent:
                     return _format(recent)
                 time.sleep(0.05)
 
             recent, clean_delta, raw_delta, raw_total, total_bytes, connected, last_err = _snapshot()
+            if abort_marker and clean_delta > 0 and abort_marker in recent:
+                raise RuntimeError(f"{op_name} rejected by target: {abort_marker}")
             if clean_delta > 0:
+                if strict_wait and wait_for and wait_for not in recent:
+                    snippet = _normalize_text(recent).strip()[-200:]
+                    raise TimeoutError(
+                        f"{op_name} timed out after {timeout:.1f}s waiting for {wait_for!r} "
+                        f"(received {clean_delta} bytes; tail={snippet!r})"
+                    )
                 return _format(recent)
             iac_only = (raw_delta > 0) or (raw_total > 0 and total_bytes == 0)
             if iac_only:
-                msg = f"serial send timed out after {timeout:.1f}s: no payload bytes received (only telnet IAC negotiation, raw_bytes={raw_total})"
+                msg = f"{op_name} timed out after {timeout:.1f}s: no payload bytes received (only telnet IAC negotiation, raw_bytes={raw_total})"
             else:
-                msg = f"serial send timed out after {timeout:.1f}s: no response bytes received"
+                msg = f"{op_name} timed out after {timeout:.1f}s: no response bytes received"
             if not connected and last_err:
                 msg = f"{msg} (disconnected: {last_err})"
             raise TimeoutError(msg)
+
+    def send(self, command: str, wait_for: str = "#", timeout: float = 3.0, clean: bool = True) -> str:
+        return self._send_payload(
+            (command + "\r\n").encode("utf-8"),
+            wait_for=wait_for,
+            timeout=timeout,
+            clean=clean,
+            strict_wait=False,
+            op_name="serial send",
+        )
+
+    def reset(self, wait_for: str = "", timeout: float = 3.0, clean: bool = True) -> str:
+        return self._send_payload(
+            CTRL_X,
+            wait_for=wait_for,
+            timeout=timeout,
+            clean=clean,
+            strict_wait=bool(wait_for),
+            op_name="serial reset (Ctrl-X/0x18)",
+            abort_marker=_CONTAINER_REBOOT_DENIED,
+        )

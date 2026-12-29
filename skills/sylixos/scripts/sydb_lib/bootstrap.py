@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import protocol as proto
-from .serial_proxy import TelnetFilter
+from .serial_proxy import SerialHub, TelnetFilter
 
 DEFAULT_PORT = 23987
 DEFAULT_REMOTE_DIR = "/tmp/.sydb"
@@ -870,6 +870,16 @@ def _boardd_shell_best_effort(host: str, port: int, token: str, cmd: str, timeou
     )
 
 
+def _serial_warm_reset(target: str, timeout: float = 3.0) -> str:
+    host, port_s = target.rsplit(":", 1)
+    hub = SerialHub(host, int(port_s))
+    hub.start()
+    try:
+        return hub.reset(wait_for="", timeout=timeout, clean=True)
+    finally:
+        hub.stop()
+
+
 def reboot_and_wait(
     host: str,
     port: int = DEFAULT_PORT,
@@ -879,8 +889,13 @@ def reboot_and_wait(
     password: str = "",
     wait_ready: float = 60.0,
     power_cmd: str = "",
+    serial_target: str = "",
+    serial_timeout: float = 3.0,
+    serial_reset_fn=None,
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
 ) -> dict:
+    if power_cmd and serial_target:
+        raise ValueError("power_cmd and serial_target cannot be used together")
     user, password, saved, use_token, use_port = _resolve_board_conn(host, port, token, user, password)
     old_info = probe_boardd(host, use_port, use_token, timeout=1.0)
     if old_info is None and not token:
@@ -899,6 +914,7 @@ def reboot_and_wait(
 
     t0 = time.monotonic()
     deadline = t0 + max(1.0, float(wait_ready))
+    serial_output = ""
 
     if power_cmd:
         subprocess.run(
@@ -909,6 +925,14 @@ def reboot_and_wait(
             text=True,
             timeout=min(30.0, max(5.0, float(wait_ready))),
         )
+    elif serial_target:
+        rst_timeout = min(float(serial_timeout), max(0.0, float(wait_ready)))
+        fn = serial_reset_fn or _serial_warm_reset
+        try:
+            serial_output = fn(serial_target, rst_timeout)
+        except TimeoutError:
+            if not (old_pid > 0 and not _tcp_port_open(host, use_port, timeout=0.5)):
+                raise
     elif old_info is not None:
         try:
             _boardd_shell_best_effort(host, use_port, use_token, "sync", timeout_ms=3000)
@@ -966,7 +990,7 @@ def reboot_and_wait(
                     "arch": new_arch,
                 })
                 save_board_state(host, state)
-            return {
+            ret = {
                 "ok": True,
                 "old_pid": old_pid,
                 "new_pid": new_pid,
@@ -976,6 +1000,11 @@ def reboot_and_wait(
                 "bootstrapped": bool(res.get("bootstrapped")),
                 "saw_disconnect": saw_disconnect,
             }
+            if serial_target:
+                ret["reset_method"] = "serial_ctrl_x"
+                ret["serial_target"] = serial_target
+                ret["serial_output"] = serial_output
+            return ret
         except (OSError, ValueError, RuntimeError, *ftplib.all_errors) as exc:
             last_err = exc
             time.sleep(0.5)

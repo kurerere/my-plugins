@@ -47,7 +47,7 @@ _GLOBAL_VALUE_OPTS = frozenset({"--board", "--token", "--arch", "--workspace"})
 _GLOBAL_FLAG_OPTS = frozenset({"--direct", "--json"})
 _SUBCMD_VALUE_OPTS = frozenset({
     "--port", "--owner", "--id", "--note", "--ttl-ms", "--idle-timeout", "--wait-ready",
-    "--power-cmd", "--pid", "--grep", "--out", "--log", "-L", "-R", "--depth", "--glob",
+    "--power-cmd", "--serial", "--pid", "--grep", "--out", "--log", "-L", "-R", "--depth", "--glob",
     "--offset", "--len", "--start-line", "--end-line", "--tail", "--head", "--max-bytes",
     "--interval", "--cursor", "--max-polls", "--context", "-C", "--max-matches", "--data",
     "--from-file", "--mode", "--old", "--new", "--cwd", "--env", "--timeout", "--stack-size",
@@ -259,7 +259,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rb = sub.add_parser("reboot")
     p_rb.add_argument("--wait-ready", type=float, default=60.0)
-    p_rb.add_argument("--power-cmd", default="")
+    p_rb_grp = p_rb.add_mutually_exclusive_group()
+    p_rb_grp.add_argument("--power-cmd", default="")
+    p_rb_grp.add_argument("--serial", default="")
     p_rb.add_argument("--idle-timeout", type=int, default=default_idle_timeout)
 
     p_lease = sub.add_parser("lease")
@@ -441,6 +443,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ssend.add_argument("--wait", default="#")
     p_ssend.add_argument("--timeout", type=float, default=3.0)
     p_ssend.add_argument("--raw", action="store_true")
+    p_sreset = ssub.add_parser("reset")
+    p_sreset.add_argument("target")
+    p_sreset.add_argument("--wait", default="")
+    p_sreset.add_argument("--timeout", type=float, default=3.0)
+    p_sreset.add_argument("--raw", action="store_true")
 
     p_gdb = sub.add_parser("gdb")
     gsub = p_gdb.add_subparsers(dest="gdb_cmd", required=True)
@@ -553,6 +560,28 @@ def _dispatch(args) -> int:
                 out = hub.send(args.text, args.wait, args.timeout, clean=not args.raw)
                 _emit({"ok": True, "data": out} if args.json else out, args.json)
             return 0
+        if args.ser_cmd == "reset":
+            if not args.direct and daemon_running():
+                r = daemon_call(
+                    {
+                        "action": "serial_reset",
+                        "target": args.target,
+                        "wait": args.wait,
+                        "timeout": args.timeout,
+                        "clean": not args.raw,
+                    },
+                    timeout=max(10.0, float(args.timeout) + 5.0),
+                )
+                if not r.get("ok"):
+                    if r.get("timed_out"):
+                        raise TimeoutError(r.get("error", "serial reset timed out"))
+                    raise RuntimeError(r.get("error", "serial reset failed"))
+                _emit(r if args.json else r["data"], args.json)
+                return 0
+            with _direct_serial(args.target) as hub:
+                out = hub.reset(wait_for=args.wait, timeout=args.timeout, clean=not args.raw)
+                _emit({"ok": True, "signal": "ctrl-x", "byte": "0x18", "data": out} if args.json else out, args.json)
+            return 0
         if args.ser_cmd == "status":
             if not daemon_running():
                 _emit({"ok": False, "running": False}, args.json)
@@ -601,6 +630,26 @@ def _dispatch(args) -> int:
         return 0
 
     if args.cmd == "reboot":
+        serial_reset_fn = None
+        if args.serial and not args.direct and daemon_running():
+            def _via_daemon_serial_reset(target: str, timeout: float) -> str:
+                r = daemon_call(
+                    {
+                        "action": "serial_reset",
+                        "target": target,
+                        "wait": "",
+                        "timeout": timeout,
+                        "clean": True,
+                    },
+                    timeout=max(10.0, float(timeout) + 5.0),
+                )
+                if not r.get("ok"):
+                    if r.get("timed_out"):
+                        raise TimeoutError(r.get("error", "serial reset timed out"))
+                    raise RuntimeError(r.get("error", "serial reset failed"))
+                return str(r.get("data", ""))
+
+            serial_reset_fn = _via_daemon_serial_reset
         res = reboot_and_wait(
             args.board,
             port=args.port,
@@ -608,6 +657,8 @@ def _dispatch(args) -> int:
             arch=args.arch,
             wait_ready=args.wait_ready,
             power_cmd=args.power_cmd,
+            serial_target=args.serial,
+            serial_reset_fn=serial_reset_fn,
             idle_timeout=args.idle_timeout,
         )
         _emit(res, args.json)

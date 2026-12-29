@@ -584,6 +584,19 @@ def _handle_rpc(state: _State, req: dict, rpc: _ActiveRpc | None = None) -> dict
             return {"ok": False, "timed_out": True, "error": str(exc)}
         return {"ok": True, "data": out}
 
+    if action == "serial_reset":
+        target = req["target"]
+        hub = _get_or_attach_serial(state, target)
+        try:
+            out = hub.reset(
+                wait_for=req.get("wait", ""),
+                timeout=float(req.get("timeout", 3.0)),
+                clean=bool(req.get("clean", True)),
+            )
+        except TimeoutError as exc:
+            return {"ok": False, "timed_out": True, "error": str(exc)}
+        return {"ok": True, "signal": "ctrl-x", "byte": "0x18", "data": out}
+
     if action == "serial_status":
         target = req.get("target")
         with state.mu:

@@ -500,6 +500,48 @@ class BoardClient:
                 pass
         return signaled
 
+    def _apply_ws_skipped(self, res: dict, items: list[tuple[int, bytes]]) -> None:
+        ws_skipped = proto.tlv_get_u32(items, proto.TAG_WS_SKIPPED, 0)
+        skipped: list[dict] = []
+        for raw in proto.tlv_all(items, proto.TAG_ENTRY):
+            ei = proto.decode_tlv(raw)
+            pids = [struct.unpack(">I", v)[0] for v in proto.tlv_all(ei, proto.TAG_PID) if len(v) == 4]
+            pid_count = proto.tlv_get_u32(ei, proto.TAG_COUNT, len(pids))
+            ent: dict = {
+                "id": proto.tlv_get_str(ei, proto.TAG_WS_ID),
+                "path": proto.tlv_get_str(ei, proto.TAG_PATH),
+                "pids": pids,
+                "pid_count": pid_count,
+                "reason": proto.tlv_get_str(ei, proto.TAG_ERRMSG),
+            }
+            mod = proto.tlv_get_str(ei, proto.TAG_MODULE)
+            if mod:
+                ent["module"] = mod
+            skipped.append(ent)
+        total_skipped = max(ws_skipped, len(skipped))
+        if total_skipped <= 0:
+            return
+        res["workspaces_skipped"] = total_skipped
+        res["skipped"] = skipped
+        parts = []
+        for ent in skipped:
+            label = ent["id"] or ent["path"]
+            if ent["pids"]:
+                pids_txt = ",".join(str(p) for p in ent["pids"])
+                if ent.get("module"):
+                    parts.append(f"{label} (pids={pids_txt}, module={ent['module']})")
+                else:
+                    parts.append(f"{label} (pids={pids_txt})")
+            elif ent["reason"]:
+                parts.append(f"{label} ({ent['reason']})")
+            else:
+                parts.append(label)
+        detail = "; ".join(parts) if parts else f"{total_skipped} workspace(s)"
+        res["warning"] = (
+            f"skipped removing {total_skipped} workspace(s) to avoid ramfs st_ino reuse corruption: "
+            f"{detail}; kill the holding process(es) or use 'tmp rm --force' to override."
+        )
+
     def shutdown(self, keep_files: bool = False) -> dict:
         cleaned_stale_pids: list[int] = []
         try:
@@ -510,7 +552,7 @@ class BoardClient:
         items = self._call(proto.OP_SHUTDOWN, payload)
         self.close()
         clear_board_state(self.host)
-        return {
+        res: dict = {
             "ok": True,
             "keep_files": bool(keep_files),
             "removed": proto.tlv_get_u32(items, proto.TAG_COUNT),
@@ -518,6 +560,8 @@ class BoardClient:
             "kprobe_unloaded": bool(proto.tlv_get_u8(items, proto.TAG_KPROBE_UNLOADED)),
             "cleaned_stale_pids": cleaned_stale_pids,
         }
+        self._apply_ws_skipped(res, items)
+        return res
 
     def ws_create(self, ws_id: str = "") -> dict:
         p = proto.tlv_str(proto.TAG_WS_ID, ws_id) if ws_id else b""
@@ -540,18 +584,22 @@ class BoardClient:
             })
         return out
 
-    def ws_rm(self, ws_id: str = "", remove_all: bool = False) -> dict:
+    def ws_rm(self, ws_id: str = "", remove_all: bool = False, force: bool = False) -> dict:
         p = bytearray()
         if remove_all:
             p += proto.tlv_u8(proto.TAG_ALL, 1)
         elif ws_id:
             p += proto.tlv_str(proto.TAG_WS_ID, ws_id)
+        if force:
+            p += proto.tlv_u8(proto.TAG_FORCE, 1)
         items = self._call(proto.OP_WS_RM, bytes(p))
-        return {
+        res: dict = {
             "removed": proto.tlv_get_u32(items, proto.TAG_COUNT),
             "workspaces_removed": proto.tlv_get_u32(items, proto.TAG_WS_REMOVED),
             "root": proto.tlv_get_str(items, proto.TAG_WS_ROOT),
         }
+        self._apply_ws_skipped(res, items)
+        return res
 
     def stat(self, paths: list[str], want_crc32: bool = False, want_sha256: bool = False) -> list[dict]:
         p = bytearray()

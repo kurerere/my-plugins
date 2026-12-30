@@ -307,7 +307,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_trm = tsub.add_parser("rm")
     p_trm.add_argument("ws_id", nargs="?", default="")
     p_trm.add_argument("--all", action="store_true")
-    tsub.add_parser("clean")
+    p_trm.add_argument("--force", action="store_true")
+    p_tclean = tsub.add_parser("clean")
+    p_tclean.add_argument("--force", action="store_true")
 
     p_stat = sub.add_parser("stat")
     p_stat.add_argument("paths", nargs="+")
@@ -832,7 +834,8 @@ def _dispatch(args) -> int:
         return 0
     if args.cmd == "shutdown":
         if use_daemon:
-            _emit(call_board("shutdown", keep_files=args.keep_files), args.json)
+            res = call_board("shutdown", keep_files=args.keep_files)
+            _emit(res, args.json)
         else:
             cli = BoardClient(args.board, args.port, args.token, arch=args.arch)
             fallback = False
@@ -852,6 +855,8 @@ def _dispatch(args) -> int:
             if fallback:
                 res = shutdown_stale_boardd_via_telnet(args.board, keep_files=args.keep_files)
             _emit(res, args.json)
+        if not args.json and isinstance(res, dict) and res.get("warning"):
+            sys.stderr.write(f"[sydb warning] {res['warning']}\n")
         return 0
     if args.cmd == "lease":
         _emit(
@@ -896,10 +901,22 @@ def _dispatch(args) -> int:
             if not args.all and not args.ws_id:
                 print("error: workspace id or --all is required", file=sys.stderr)
                 return 2
-            _emit(call_board("ws_rm", ws_id=args.ws_id, remove_all=args.all), args.json)
+            rm_kw = {"ws_id": args.ws_id, "remove_all": args.all}
+            if args.force:
+                rm_kw["force"] = True
+            res = call_board("ws_rm", **rm_kw)
+            _emit(res, args.json)
+            if not args.json and isinstance(res, dict) and res.get("warning"):
+                sys.stderr.write(f"[sydb warning] {res['warning']}\n")
             return 0
         if args.tmp_cmd == "clean":
-            _emit(call_board("ws_rm", remove_all=True), args.json)
+            clean_kw = {"remove_all": True}
+            if args.force:
+                clean_kw["force"] = True
+            res = call_board("ws_rm", **clean_kw)
+            _emit(res, args.json)
+            if not args.json and isinstance(res, dict) and res.get("warning"):
+                sys.stderr.write(f"[sydb warning] {res['warning']}\n")
             return 0
     if args.cmd == "stat":
         entries = call_board("stat", paths=[rpath(p) for p in args.paths], want_crc32=args.crc32, want_sha256=args.sha256)

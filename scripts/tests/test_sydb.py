@@ -628,6 +628,122 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(rb_res["reset_method"], "serial_ctrl_x")
         self.assertEqual(rb_res["serial_output"], "kernel rebooting...\n")
 
+    def test_sigterm_recovered_and_0x0f01_preserved(self):
+        from sydb_lib import client as sydb_client
+        from sydb_lib import protocol as proto
+
+        cli = sydb_client.BoardClient("127.0.0.1", 23987)
+        for code in (0, 42):
+            raw = 0x0F00 | code
+            rec = (
+                proto.tlv_u32(proto.TAG_PID, 70 + code)
+                + proto.tlv_i32(proto.TAG_EXIT_CODE, code)
+                + proto.tlv_i32(proto.TAG_SIGNAL, 0)
+                + proto.tlv_i32(proto.TAG_RAW_STATUS, raw)
+                + proto.tlv_u32(proto.TAG_EXIT_FLAGS, proto.EXIT_FLAG_RECOVERED)
+            )
+            cli._call = lambda op, p=b"", timeout=None, r=rec: proto.decode_tlv(r)
+            er = cli.exec_cmd(["/tmp/app"])
+            self.assertEqual((er["exit_code"], er["signal"], er["raw_status"], er["raw_signal"]), (code, 0, raw, 15))
+            self.assertTrue(er["exit_status_recovered"])
+
+        term = (
+            proto.tlv_u32(proto.TAG_PID, 71)
+            + proto.tlv_i32(proto.TAG_EXIT_CODE, 143)
+            + proto.tlv_i32(proto.TAG_SIGNAL, 15)
+            + proto.tlv_i32(proto.TAG_RAW_STATUS, 0x0F01)
+        )
+        cli._call = lambda op, p=b"", timeout=None: proto.decode_tlv(term)
+        tr = cli.exec_cmd(["/tmp/app"])
+        self.assertEqual((tr["exit_code"], tr["signal"], tr["raw_status"]), (143, 15, 0x0F01))
+        self.assertNotIn("exit_status_recovered", tr)
+
+    def test_ws_rm_and_shutdown_active_mapping_protection(self):
+        from sydb_lib import client as sydb_client
+        from sydb_lib import protocol as proto
+
+        cli = sydb_client.BoardClient("127.0.0.1", 23987)
+        cli.close = lambda: None
+        cli.cleanup_stale_boardd = lambda: []
+        sent = []
+        skip_ent = (
+            proto.tlv_str(proto.TAG_WS_ID, "ws_busy")
+            + proto.tlv_str(proto.TAG_PATH, "/tmp/sydb/ws_busy")
+            + proto.tlv_u32(proto.TAG_COUNT, 1)
+            + proto.tlv_u32(proto.TAG_PID, 303)
+            + proto.tlv_str(proto.TAG_MODULE, "/tmp/sydb/ws_busy/app")
+            + proto.tlv_str(proto.TAG_ERRMSG, "active ELF mapping")
+        )
+
+        def fake_call(op, p=b""):
+            items = proto.decode_tlv(p)
+            sent.append((op, items))
+            if op == proto.OP_WS_RM:
+                if proto.tlv_get_u8(items, proto.TAG_FORCE, 0):
+                    return proto.decode_tlv(
+                        proto.tlv_u32(proto.TAG_COUNT, 2)
+                        + proto.tlv_u32(proto.TAG_WS_REMOVED, 1)
+                        + proto.tlv_str(proto.TAG_WS_ROOT, "/tmp/sydb")
+                    )
+                return proto.decode_tlv(
+                    proto.tlv_u32(proto.TAG_COUNT, 0)
+                    + proto.tlv_u32(proto.TAG_WS_REMOVED, 0)
+                    + proto.tlv_str(proto.TAG_WS_ROOT, "/tmp/sydb")
+                    + proto.tlv_u32(proto.TAG_WS_SKIPPED, 1)
+                    + proto.tlv_raw(proto.TAG_ENTRY, skip_ent)
+                )
+            if op == proto.OP_SHUTDOWN:
+                return proto.decode_tlv(
+                    proto.tlv_u32(proto.TAG_COUNT, 1)
+                    + proto.tlv_u32(proto.TAG_WS_REMOVED, 0)
+                    + proto.tlv_u8(proto.TAG_KPROBE_UNLOADED, 0)
+                    + proto.tlv_u32(proto.TAG_WS_SKIPPED, 1)
+                    + proto.tlv_raw(proto.TAG_ENTRY, skip_ent)
+                )
+            return []
+
+        cli._call = fake_call
+        r_safe = cli.ws_rm(ws_id="ws_busy")
+        self.assertIsNone(proto.tlv_first(sent[-1][1], proto.TAG_FORCE))
+        self.assertEqual(r_safe["workspaces_skipped"], 1)
+        self.assertEqual(r_safe["skipped"][0]["pids"], [303])
+        self.assertIn("ramfs st_ino", r_safe["warning"])
+
+        r_force = cli.ws_rm(ws_id="ws_busy", force=True)
+        self.assertEqual(proto.tlv_get_u8(sent[-1][1], proto.TAG_FORCE), 1)
+        self.assertNotIn("workspaces_skipped", r_force)
+
+        with mock.patch.object(sydb_client, "clear_board_state"):
+            r_sd = cli.shutdown(keep_files=False)
+        self.assertEqual(r_sd["workspaces_skipped"], 1)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        captured = []
+
+        def fake_daemon_call(req, timeout=35.0):
+            captured.append(req)
+            return {"ok": True, "data": r_safe}
+
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=True),
+            mock.patch.object(sydb_cli, "daemon_call", side_effect=fake_daemon_call),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", err),
+        ):
+            self.assertEqual(sydb_cli.main(["--board", "1.2.3.4", "tmp", "rm", "ws_busy"]), 0)
+        self.assertIn("[sydb warning]", err.getvalue())
+
+        out_f = io.StringIO()
+        with (
+            mock.patch.object(sydb_cli, "daemon_running", return_value=True),
+            mock.patch.object(sydb_cli, "daemon_call", side_effect=fake_daemon_call),
+            mock.patch("sys.stdout", out_f),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            self.assertEqual(sydb_cli.main(["--board", "1.2.3.4", "tmp", "clean", "--force"]), 0)
+        self.assertTrue(captured[-1]["kwargs"]["force"])
+
 
 if __name__ == "__main__":
     unittest.main()

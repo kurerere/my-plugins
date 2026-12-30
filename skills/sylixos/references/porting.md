@@ -72,7 +72,7 @@
 ### `VPROC_EXIT_FORCE` 与非主线程 `exit()` 导致 `SIGKILL`/`SIGTERM` 退出状态字污染
 
 - 目标板 `/etc/profile` 开启 `VPROC_EXIT_FORCE="1"` 时，主线程从 `main()` 返回会进入 `vprocExit()`。该流程早于 `vprocAtExit()` 执行 `vprocThreadKill()`，向残留子线程发送 `SIGKILL`。子线程在 `__signalKillHandle()` 中调用 `vprocSetImmediatelyTerm(pid, SIGKILL)` 写入 `VP_iExitSignal = 9`，导致父进程 `waitpid()` 收到 `status = 2304`（`0x0900`），覆盖正常的 `exit(0)`。
-- 即使在 `VPROC_EXIT_FORCE="0"` 下，**非主线程调用 `exit(code)` / `_exit(code)`** 也会经 `sigqueue(SIGTERM, code)` 通知主线程，使 `waitpid()` 收到 `0x0f00 | (code & 0xFF)`（外部真实 `kill -TERM` 固定为 `0x0f01`）。父进程或测试 runner 仅可安全还原 `0x0f00` 与 `0x0f02..0x0fFF`（保留 `0x0f01` 不掩盖外部 `SIGTERM`）。此外，若进程自定义了 `SIGTERM` 处理器或设为 `SIG_IGN`，非主线程 `exit()` 会被拦截导致主线程无法退出。
+- 即使在 `VPROC_EXIT_FORCE="0"` 下，**非主线程调用 `exit(code)` / `_exit(code)`** 也会经 `sigqueue(SIGTERM, code)` 通知主线程，使 `waitpid()` 收到 `0x0f00 | (code & 0xFF)`（外部真实 `kill -TERM` 固定为 `0x0f01`）。`sydb` 的 `boardd` 已自动还原 `0x0f00` 与 `0x0f02..0x0fFF`（保留 `0x0f01` 不掩盖外部 `SIGTERM`），上层 runner 无需额外解析。此外，若进程自定义了 `SIGTERM` 处理器或设为 `SIG_IGN`，非主线程 `exit()` 会被拦截导致主线程无法退出。
 - 凡是自建后台线程池或应用内 AIO 工作线程的程序，必须在 `main()` 返回前主动唤醒并通过 `API_ThreadJoin` 或 `pthread_join` 回收全部后台线程，不能放到 `atexit()` 或析构函数中。
 - 验证子进程真实退出状态时，使用 `posix_spawn` 配合 `waitpid` 校验 `WIFEXITED(status)` 和 `WEXITSTATUS(status)`，不以 ttinyShell 的 `echo $?` 作为唯一依据。
 

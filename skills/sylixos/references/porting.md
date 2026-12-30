@@ -18,6 +18,7 @@
 - 其他常见缺失或桩接口：`vfork`、`epoll_create*`、`openat` 等 `*at` 文件接口、`sendfile`、`link`、`getauxval` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。其中 `getauxval` 在用户态与内核符号表均未导出，`-shared` 链接期不拦截，板端加载报 `[ld] can not find symbol: getauxval`；AArch64 如需探测硬件能力仅可弱引用 `bspInfoHwcap()`（现有 BSP 未置位 `HWCAP_ATOMICS`）。
 - 原生 ELF TLS：SylixOS 加载器未实现标准原生 ELF TLS 重定位（如 `R_AARCH64_TLS*`、`R_X86_64_TPOFF*`）与 `.tdata`/DTV 初始化，仅面向 Go runtime 提供 16B 纯零静态 `PT_TLS` 槽位（`.init_array` 期间 `TPIDR_EL0` 仍为 `0`）。C/C++ 移植与工具链配置须维持 emulated TLS（GCC `--disable-tls` / Clang `-femulated-tls`），具体以当前内核 `elf_loader.c` 与架构 `*Elf.c` 为准。
 - `STT_GNU_IFUNC` / `R_*_IRELATIVE`：加载器不支持 IFUNC 间接重定位。移植含多版本分发的库（如 `libatomic`、`target_clones` 或 configure `try_ifunc`）时须显式关闭，避免宿主机编过而板端加载报 `ERROR_LOADER_RELOCATE`。
+- 非 C / FFI 绑定（Rust/Go/Zig 等）不可照搬 POSIX 原型或 Linux 结构体布局：须对照目标 Base 头文件核对类型宽度、符号性与结构体字段（例如 `struct dirent` 无 `d_ino`/`d_reclen`、`sockaddr*` 带 BSD 首字节 `*_len`、`nl_item` 为 `long`、`kill`/`sigqueue` 首参为 `ULONG`、`fgets` 长度参数为 `size_t`），并比对基线动态符号表（`*at` 族仅新版 ECS 提供、旧基线缺失）。
 
 ## 平台 API 差异核对点
 
@@ -29,6 +30,9 @@
 | `optarg` 与 `optind` | 头文件实现为宏、TLS 还是外部变量 | 采用实际声明，勿复制他处 `extern` |
 | `SCHED_OTHER` 与 `SCHED_RR` | 当前常量定义与实际调度语义 | 数值相等时处理 `switch` 重复 `case`，勿据此假定策略等价 |
 | `EOVERFLOW` 与 `E2BIG` | 头文件常量数值定义 | 数值相等时保护 `errno` `switch` 重复 `case` |
+| 64 位堆分配对齐（`ptmalloc3`） | 64 位 `malloc()` 仅保证 `MALLOC_ALIGNMENT = 8`（区别于 Linux 64 位的 16 字节对齐） | 要求 `>= 16B` 对齐（`u128`/SIMD/16B 原子操作等）须走 `posix_memalign` 或在运行时将自然对齐下限设为 8 |
+| `_SC_ARG_MAX` 与 `posix_spawn` 参数上限 | `sysconf(_SC_ARG_MAX)` 返回 `LW_CFG_SHELL_MAX_KEYWORDLEN`（远小于 POSIX 最小值），ARM64 `PAGE_SIZE` 可为 64 KiB；`posix_spawn` 超出 `LW_CFG_SHELL_MAX_PARAMNUM` 项 `argv`/`envp` 时静默截断不报 `E2BIG` | 批处理工具勿按 `ARG_MAX - PAGE_SIZE` 扣减预算；调用侧须限制单次参数个数并自动拆批 |
+| 系统根证书路径 | 目标板通常无 `/etc/ssl`、`/etc/pki`、`/usr/share/ca-certificates`，且 `SSL_CERT_FILE`/`SSL_CERT_DIR` 可能未设或仅设含 bundle 文件的目录 | TLS/证书探测层将 `/lib/jsre/certs/ca-certificates.crt`（及目录 `/lib/jsre/certs`）纳入默认候选并保留环境变量覆盖 |
 
 ## 跨架构扩展（含 x86-64）
 
@@ -65,9 +69,10 @@
 - 历史记录中 `SOCK_NONBLOCK` 与 `accept4` 可能只改 lwIP 状态而未同步 VFS `O_NONBLOCK`。核对 `fcntl` 状态与实际阻塞行为，确认失效时再显式设 `O_NONBLOCK` 或 `FD_CLOEXEC`，勿无条件改写所有描述符。
 - 检查事件后端 `POLLIN`、`POLLOUT`、超时、唤醒及 `poll` 是否经 `pselect` 实现，勿伪造就绪或缩短轮询间隔。
 
-### `VPROC_EXIT_FORCE="1"` 下残留后台线程触发 `SIGKILL`
+### `VPROC_EXIT_FORCE` 与非主线程 `exit()` 导致 `SIGKILL`/`SIGTERM` 退出状态字污染
 
 - 目标板 `/etc/profile` 开启 `VPROC_EXIT_FORCE="1"` 时，主线程从 `main()` 返回会进入 `vprocExit()`。该流程早于 `vprocAtExit()` 执行 `vprocThreadKill()`，向残留子线程发送 `SIGKILL`。子线程在 `__signalKillHandle()` 中调用 `vprocSetImmediatelyTerm(pid, SIGKILL)` 写入 `VP_iExitSignal = 9`，导致父进程 `waitpid()` 收到 `status = 2304`（`0x0900`），覆盖正常的 `exit(0)`。
+- 即使在 `VPROC_EXIT_FORCE="0"` 下，**非主线程调用 `exit(code)` / `_exit(code)`** 也会经 `sigqueue(SIGTERM, code)` 通知主线程，使 `waitpid()` 收到 `0x0f00 | (code & 0xFF)`（外部真实 `kill -TERM` 固定为 `0x0f01`）。父进程或测试 runner 仅可安全还原 `0x0f00` 与 `0x0f02..0x0fFF`（保留 `0x0f01` 不掩盖外部 `SIGTERM`）。此外，若进程自定义了 `SIGTERM` 处理器或设为 `SIG_IGN`，非主线程 `exit()` 会被拦截导致主线程无法退出。
 - 凡是自建后台线程池或应用内 AIO 工作线程的程序，必须在 `main()` 返回前主动唤醒并通过 `API_ThreadJoin` 或 `pthread_join` 回收全部后台线程，不能放到 `atexit()` 或析构函数中。
 - 验证子进程真实退出状态时，使用 `posix_spawn` 配合 `waitpid` 校验 `WIFEXITED(status)` 和 `WEXITSTATUS(status)`，不以 ttinyShell 的 `echo $?` 作为唯一依据。
 

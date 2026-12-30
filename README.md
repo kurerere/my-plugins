@@ -12,13 +12,13 @@
 
 ```bash
 # 安装全部技能
-npx skills add kurerere/skills -g -a claude-code codex zcode
+npx skills add kurerere/my-plugins -g -a claude-code codex zcode
 
 # 仅安装指定技能
-npx skills add kurerere/skills -g -a claude-code codex zcode -s sylixos -y
+npx skills add kurerere/my-plugins -g -a claude-code codex zcode -s sylixos -y
 
 # 查看分组与技能列表
-npx skills add kurerere/skills --list
+npx skills add kurerere/my-plugins --list
 ```
 
 更新已安装的全局技能：

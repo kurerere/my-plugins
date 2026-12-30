@@ -8,7 +8,7 @@ description: 复盘近期会话中的 sylixos 技能与 sydb 使用日志，定�
 ## 路径约定
 
 - `<SKILL_DIR>`：本技能所在目录。
-- `sydb` 底层源码仓库：`/home/wangjijie/workspace/agent_sydb`（按当前环境调整）。
+- `sydb` 底层源码仓库：`/home/wangjijie/code/sylixos/sydb`（按当前环境调整）。
 - `sylixos` 技能源仓库：`/home/wangjijie/code/github/skills`（按当前环境调整）。
 - 禁止直接修改 Magpie 管理的本地技能原件，所有改动只在源仓库完成并经推送与 Magpie 同步生效。
 
@@ -32,7 +32,7 @@ python3 <SKILL_DIR>/scripts/collect_sessions.py --days 7 --limit 15 --exclude-id
 
 ### 2. 根因归类与现状核对
 
-- 将每个问题归类为三类之一：`agent_sydb` 底层缺陷、`sylixos` 文档或触发边界缺陷、缺失能力。
+- 将每个问题归类为三类之一：`sydb` 底层缺陷、`sylixos` 文档或触发边界缺陷、缺失能力。
 - 逐项核对当前最新源码与提交历史，剔除已在近期 commit 中修复的历史噪音。
 - 产出精简优化清单，每项写明根因、改动位置及可量化的预期收益。
 
@@ -48,7 +48,7 @@ python3 <SKILL_DIR>/scripts/collect_sessions.py --days 7 --limit 15 --exclude-id
 
 经用户确认（或当前任务已明确授权）后执行：
 
-1. 在 `agent_sydb` 本地提交改动（无 AI 署名）。
+1. 在 `sydb` 本地提交改动（无 AI 署名）。
 2. 将双架构 `bin/boardd-{arm64,x86_64}`（如有改动含 `bin/board_probe-*.ko`）、`host/sydb.py`、`host/sydb_lib/*.py` 与更新后的 `references/*.md` 同步到 `skills/sylixos/`。
 3. 在 `skills` 源仓库运行：
    ```bash
@@ -66,7 +66,7 @@ python3 <SKILL_DIR>/scripts/collect_sessions.py --days 7 --limit 15 --exclude-id
 
 - 扫描窗口、命中会话数、剔除项与核心发现。
 - 优化前后 A/B 实测对照表（明确单位、轮次与中位数）。
-- `agent_sydb` 与 `skills` 的 commit hash、Magpie 同步与 `cmp -s` 结果。
+- `sydb` 与 `skills` 的 commit hash、Magpie 同步与 `cmp -s` 结果。
 - 未实测范围（如无实板时仅完成交叉编译的架构）与残留检查结果。
 
 ## 纪律

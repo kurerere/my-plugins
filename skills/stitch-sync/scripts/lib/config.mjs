@@ -69,6 +69,19 @@ export function findRoot(startDir = process.cwd()) {
     }
 }
 
+export function assertNodeVersion(minMajor = 22, minMinor = 6, rawVersion = process.versions.node) {
+    const match = /^v?(\d+)\.(\d+)/.exec(String(rawVersion || ''))
+    const major = match ? Number(match[1]) : 0
+    const minor = match ? Number(match[2]) : 0
+    if (!match || major < minMajor || (major === minMajor && minor < minMinor)) {
+        const error = new Error(
+            `snapshot.ts 需要 Node >= ${minMajor}.${minMinor}（原生 TypeScript 剥离），当前版本 ${rawVersion}；请升级 Node`,
+        )
+        error.code = 'UNSUPPORTED_NODE'
+        throw error
+    }
+}
+
 export function loadConfig(startDir = process.cwd()) {
     const root = findRoot(startDir) ?? path.resolve(startDir)
     const configFile = path.join(root, STITCH_DIR, 'config.json')

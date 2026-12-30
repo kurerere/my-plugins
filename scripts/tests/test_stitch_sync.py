@@ -95,6 +95,17 @@ assert.ok(res.markdown.includes('src/Home.tsx'))
 
 const bp = diff.describeNewScreen(remoteHtml, {{ slug: 'new-page' }})
 assert.ok(bp.markdown.includes('Overview'))
+
+assert.doesNotThrow(() => cfg.assertNodeVersion(22, 6, '22.6.0'))
+assert.doesNotThrow(() => cfg.assertNodeVersion(22, 6, '24.0.0'))
+assert.throws(
+  () => cfg.assertNodeVersion(22, 6, '22.5.0'),
+  (e) => e.code === 'UNSUPPORTED_NODE' && e.message.includes('22.6'),
+)
+assert.throws(
+  () => cfg.assertNodeVersion(22, 6, '20.18.0'),
+  (e) => e.code === 'UNSUPPORTED_NODE' && e.message.includes('22.6'),
+)
 console.log('UNIT_OK')
 """,
             encoding="utf-8",

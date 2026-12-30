@@ -5,7 +5,7 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 
 # SylixOS
 
-先确认当前项目约定、目标配置与任务类型，再按需加载对应参考：
+按任务按需加载对应参考：
 
 | 任务 | 参考 |
 | --- | --- |
@@ -20,13 +20,13 @@ description: SylixOS 及 ECS、JSRE、VSOA、RealEvo-Stream、Armory 相关任�
 
 ## 核心边界
 
-- 以当前源码、SDK、配置和目标实测为准。历史线索与手册版本不替代当前证据。
-- 操作限于已授权范围。不自行部署、发布、安装 SDK、扫网换板或修改全局配置。
-- 远端超时代表结果未知。先只读检查目标状态再决定是否重试。
+- 以当前源码、SDK、配置和目标实测为准，历史线索与手册版本不替代当前证据。
+- 操作限于已授权范围，不自行部署、发布、安装 SDK、扫网换板或修改全局配置。
+- 远端超时代表结果未知，先只读检查目标状态再决定是否重试。
 - 区分构建通过、传输完成、目标运行与回归覆盖，如实说明实测范围与未验证项。
-- 新建 SylixOS 工程（`sycc create`）、应用/库/`.ko` 交叉构建（`sycc build --platform ...`）、构建产物原生 FTP 部署上传（`sycc deploy --device ...`）、Base/klib/BSP 构建与部署清单、离线 ELF/ABI 校验、`.rlproject` 迁移与 `.sycc/` Armory 打包发布优先使用独立的 `sycc` 技能（与 `sydb` 零互相依赖）；本技能负责板端命令执行、`.ko` 模块加载（`modulereg`）、调试/日志/探针/串口/GDB、AcoHub/手册、API 移植与旧 `rl-*` 兼容。
+- 工程创建、交叉构建、`sycc deploy`、Base/klib/BSP 构建与离线 ELF/ABI 校验、`.sycc/` 打包发布交由独立的 `sycc` 技能（与 `sydb` 零互相依赖）。
 
 ## 路径约定
 
-- `<SKILL_DIR>` 指本文件所在目录。`<SKILL_DIR>/scripts/sydb.py` 为 arm64 与 x86-64 板卡主用工具，对应预编译产物位于 `<SKILL_DIR>/bin/`（`boardd-arm64`、`boardd-x86_64`、`board_probe-arm64.ko`、`board_probe-x86_64.ko`）。`<SKILL_DIR>/scripts/telnet_runner.py`、`ftp_client.py`、`fat_check.py` 保留作为其他架构、`/tmp` 不可写、重启等待或 FAT32 排查脚本，完整参数见 `--help`。
-- `<DATA_ROOT>` 取自环境变量 `AGENTS_SKILL_DATA_DIR`，未设置时默认为 `~/.agents/skill-data`。产品手册与本机 RealEvo 适配器位于该目录下，技能本身不含手册、SDK 或调试器。
+- `<SKILL_DIR>` 指本文件所在目录；`<SKILL_DIR>/scripts/sydb.py` 为 arm64/x86-64 主用工具（预编译产物位于 `bin/`），`telnet_runner.py`/`ftp_client.py`/`fat_check.py` 保留作备用（参数见 `--help`）。
+- `<DATA_ROOT>` 取自 `AGENTS_SKILL_DATA_DIR`（默认 `~/.agents/skill-data`），本机手册与外部适配器位于该目录。

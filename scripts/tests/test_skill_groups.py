@@ -74,6 +74,33 @@ class SkillGroupTests(unittest.TestCase):
         entry.write_text(entry.read_text() + "\n[guide](references/guide.md)\n")
         self.assertEqual(self.inspect(), [])
 
+    def test_human_facing_docs_inside_skill_are_rejected(self):
+        path = self.root / "skills/commit"
+        references = path / "references"
+        references.mkdir()
+        (path / "README.md").write_text("# readme\n")
+        (references / "CHANGELOG.md").write_text("# changes\n")
+        errors = self.inspect()
+        matched = [e for e in errors if "human-facing doc" in e]
+        self.assertGreaterEqual(len(matched), 2)
+
+    def test_nested_references_directory_is_rejected(self):
+        path = self.root / "skills/commit"
+        nested = path / "references/nested"
+        nested.mkdir(parents=True)
+        (nested / "guide.md").write_text("# nested\n")
+        entry = path / "SKILL.md"
+        entry.write_text(entry.read_text() + "\n[guide](references/nested/guide.md)\n")
+        errors = self.inspect()
+        self.assertTrue(any("one level deep" in e for e in errors))
+
+    def test_unreferenced_reference_doc_is_rejected(self):
+        references = self.root / "skills/commit/references"
+        references.mkdir()
+        (references / "orphan.md").write_text("# orphan\n")
+        errors = self.inspect()
+        self.assertTrue(any("unreferenced file" in e for e in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

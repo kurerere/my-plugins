@@ -7,7 +7,7 @@
 1. 先查现成制品：移植主程序或补齐第三方依赖前，先用 `armory search` 查运行时包与 `*-devel` 开发包，已有可用包时不重复移植。`-devel` 依赖优先用 `sycc dep fetch` 拉取至只读缓存目录，不污染共享 rootfs。
 2. 优先用 `sycc` 托管交叉构建：新建空白工程用 `sycc create`；已有上游目录（CMake、Autotools、Make、GYP 或自定义脚本）先用 `sycc init` 生成 `.sycc/` 配置并通过 `sycc build --platform ...` / `sycc cmake` / `sycc run` 构建（详见独立的 `sycc` 技能），零 `.realevo/` 耦合且自动管理多架构 ABI 与只读 Base 视图。既有 `.rlproject` 工程可用 `sycc migrate` 迁移；仅明确要求维持旧工作区时回退 `rl-project` / `rl-build`（见 [realevo-stream.md](realevo-stream.md)）。
 3. 隔离上游与移植改动：项目无既有分支约定时，建议将上游仓库设为只读 `upstream`（禁用推送），在独立移植分支（如 `feat/sylixos`）承载最小化改动，便于对照基线升级。
-4. 闭环验证：交叉编译通过后，优先执行 `sycc verify <elf...> --platform <plat>` 一次覆盖 ELF 格式、宿主污染、无 symver、传递闭包符号归因与 x86-64/ARM64 ABI 静态检查（旧工程再回退 `rl-build symbolcheck` 与手工 `readelf`/`nm`），随后用 `sycc deploy --device <alias|ip>` 部署到目标板实测。第三方命令行工具在无特殊路径要求时优先放到 `/usr/local/bin`，避免污染 `/bin`。
+4. 闭环验证：交叉编译通过后用 `sycc verify <elf...> --platform <plat>` 做离线校验（旧工程回退 `rl-build symbolcheck` 与手工 `readelf`/`nm`），再用 `sycc deploy --device <alias|ip>` 部署实测。第三方 CLI 工具无特殊路径要求时优先放到 `/usr/local/bin`，避免污染 `/bin`。
 
 ## 头文件声明与内核实现差异
 
@@ -39,7 +39,7 @@
 已有 ARM64 移植项目扩展到 x86-64 或其他架构时，按以下顺序核对并验证。
 
 1. 核对多架构构建与打包配置。检查 `.sycc/config.toml` 的 `[targets]` 与 `[[armory]]` 配置（旧工程核对 `.rlproject/.rlconfig` 的 `platform` 字段、`Makefile` 工具链 `PATH` 追加逻辑、`armory.json` 或 `.armoryrc.json` 以及打包脚本），去掉 `ARM64_GENERIC` 或 `platforms[0]` 硬编码。
-2. 核对静态 ELF、基线符号与 ABI。优先运行 `sycc verify <elf> --base <base> --arch X86_64`（覆盖 ELF 架构、基线与传递闭包符号差集以及 `-mno-red-zone` / `-mlong-double-64` 静态检查）；手工复核时用交叉 `readelf -h` 确认 `ELF64` 和 `Advanced Micro Devices X86-64`，并用 `nm -D --undefined-only` 提取全部 `U` 符号与对应架构 `symbol.c`、`libvpmpdm.so`、`libcextern.so` 求差集并确保差集为空。
+2. 核对静态 ELF、基线符号与 ABI。优先运行 `sycc verify <elf> --base <base> --arch X86_64`；手工复核时用交叉 `readelf -h` 确认 `ELF64` 与 `Advanced Micro Devices X86-64`，并用 `nm -D --undefined-only` 与对应架构 `symbol.c`/`libvpmpdm.so`/`libcextern.so` 求差集确保为空。
 3. 排查新激活的架构分支与线程生命周期。检索上游 `__x86_64__`、`cpuid`、`rdtsc`、SSE 和 `long double` 分支，核对其兼容 `-m64 -mno-red-zone -mlong-double-64`（由 `sycc` 或旧 `sylixos.toolchain.cmake` 注入）。同步复核线程 CPU 亲和度与后台线程退出回收逻辑。
 4. 在目标板隔离目录实测。先只读执行 `uname -a`、`modules`、`cat /etc/profile`、`df` 与 `ll /` 确认内核、已加载 `.ko`、`VPROC_EXIT_FORCE` 和可写挂载点。再上传二进制到独立临时目录测试常规路径、x86-64 专属路径和异常退出码，测完删除临时目录。
 
@@ -72,7 +72,7 @@
 ### `VPROC_EXIT_FORCE` 与非主线程 `exit()` 导致 `SIGKILL`/`SIGTERM` 退出状态字污染
 
 - 目标板 `/etc/profile` 开启 `VPROC_EXIT_FORCE="1"` 时，主线程从 `main()` 返回会进入 `vprocExit()`。该流程早于 `vprocAtExit()` 执行 `vprocThreadKill()`，向残留子线程发送 `SIGKILL`。子线程在 `__signalKillHandle()` 中调用 `vprocSetImmediatelyTerm(pid, SIGKILL)` 写入 `VP_iExitSignal = 9`，导致父进程 `waitpid()` 收到 `status = 2304`（`0x0900`），覆盖正常的 `exit(0)`。
-- 即使在 `VPROC_EXIT_FORCE="0"` 下，**非主线程调用 `exit(code)` / `_exit(code)`** 也会经 `sigqueue(SIGTERM, code)` 通知主线程，使 `waitpid()` 收到 `0x0f00 | (code & 0xFF)`（外部真实 `kill -TERM` 固定为 `0x0f01`）。`sydb` 的 `boardd` 已自动还原 `0x0f00` 与 `0x0f02..0x0fFF`（保留 `0x0f01` 不掩盖外部 `SIGTERM`），上层 runner 无需额外解析。此外，若进程自定义了 `SIGTERM` 处理器或设为 `SIG_IGN`，非主线程 `exit()` 会被拦截导致主线程无法退出。
+- 即使在 `VPROC_EXIT_FORCE="0"` 下，**非主线程调用 `exit(code)` / `_exit(code)`** 也会经 `sigqueue(SIGTERM, code)` 通知主线程，使 `waitpid()` 收到 `0x0f00 | (code & 0xFF)`（外部真实 `kill -TERM` 固定为 `0x0f01`）；若进程自定义了 `SIGTERM` 处理器或设为 `SIG_IGN`，非主线程 `exit()` 会被拦截导致主线程无法退出。
 - 凡是自建后台线程池或应用内 AIO 工作线程的程序，必须在 `main()` 返回前主动唤醒并通过 `API_ThreadJoin` 或 `pthread_join` 回收全部后台线程，不能放到 `atexit()` 或析构函数中。
 - 验证子进程真实退出状态时，使用 `posix_spawn` 配合 `waitpid` 校验 `WIFEXITED(status)` 和 `WEXITSTATUS(status)`，不以 ttinyShell 的 `echo $?` 作为唯一依据。
 

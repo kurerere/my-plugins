@@ -69,6 +69,15 @@ def inspect(root):
         return ['No skills found']
     allowed = {'name', 'description', 'metadata', 'license', 'allowed-tools',
                'disable-model-invocation', 'argument-hint', 'user-invocable'}
+    forbidden_docs = {
+        'readme.md',
+        'changelog.md',
+        'changes.md',
+        'contributing.md',
+        'history.md',
+        'install.md',
+        'installation.md',
+    }
     for entry in skills:
         text = entry.read_text(encoding='utf-8')
         match = re.match(r'^---\n(.*?)\n---(?:\n|$)', text, re.S)
@@ -91,8 +100,23 @@ def inspect(root):
             errors.append(f'{entry}: invalid description')
         if set(front) - allowed:
             errors.append(f'{entry}: unsupported fields {set(front)-allowed}')
+        skill_root = entry.parent.resolve()
+        refs_dir = entry.parent / 'references'
+        linked_targets = set()
+        for file in entry.parent.rglob('*'):
+            if file.is_file() and file.name.lower() in forbidden_docs:
+                errors.append(
+                    f'{file}: human-facing doc {file.name} is not allowed inside a skill directory; remove it or move repository docs to the repo root'
+                )
+        if refs_dir.is_dir():
+            for item in sorted(refs_dir.iterdir()):
+                if item.is_dir():
+                    errors.append(
+                        f'{item}: references/ must stay one level deep; move files directly under references/'
+                    )
         # Index destinations are on a single line; <> allows filename parentheses.
         for file in entry.parent.rglob('*.md'):
+            file_resolved = file.resolve()
             for line in file.read_text(encoding='utf-8').splitlines():
                 for m in re.finditer(r'\[[^\]\n]+\]\((<[^>]+>|[^)]+)\)', line):
                     dest = m[1].strip('<>')
@@ -104,10 +128,18 @@ def inspect(root):
                     path = dest.split('#')[0]
                     if path:
                         target = (file.parent / path).resolve()
-                        if not target.is_relative_to(entry.parent.resolve()):
+                        if not target.is_relative_to(skill_root):
                             errors.append(f'{file}: link escapes independently installed skill: {dest}')
                         elif not target.exists():
                             errors.append(f'{file}: missing {dest}')
+                        elif target != file_resolved:
+                            linked_targets.add(target)
+        if refs_dir.is_dir():
+            for ref in sorted(refs_dir.glob('*.md')):
+                if ref.resolve() not in linked_targets:
+                    errors.append(
+                        f'{ref}: unreferenced file under references/; link it from SKILL.md or delete it'
+                    )
     return errors + inspect_groups(root, skills)
 
 

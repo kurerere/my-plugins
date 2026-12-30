@@ -15,7 +15,7 @@
 
 - 进程创建：`fork()` 头文件有声明但内核实现返回 `ENOSYS`，不存在复制当前地址空间的路径，进程创建须改用 `posix_spawn` 或 `exec`。
 - 可选内核模块符号。SylixOS 应用以 `-shared` 链接，链接期不拦截未定义符号。例如 SysV SHM 接口 `shmget`、`shmat`、`shmdt` 和 `shmctl` 位于可选模块 `xsiipc.ko`，不在基线 `symbol.c` 导出表中。目标板未加载对应模块时运行期会报 `[ld] can not find symbol`。应比对 `nm -D --undefined-only` 的全部 `U` 符号与当前 SDK `symbol.c`、`libvpmpdm.so`、`libcextern.so` 导出表，优先通过上游开关（如 `CONFIG_NO_SHM`）裁剪可选特性。
-- 其他常见缺失或桩接口：`vfork`、`epoll_create*`、`openat` 等 `*at` 文件接口、`sendfile`、`link`、`getauxval` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。其中 `getauxval` 在用户态与内核符号表均未导出，`-shared` 链接期不拦截，板端加载报 `[ld] can not find symbol: getauxval`；AArch64 如需探测硬件能力仅可弱引用 `bspInfoHwcap()`（现有 BSP 未置位 `HWCAP_ATOMICS`）。
+- 其他常见缺失或桩接口：`vfork`、`openat` 等 `*at` 文件接口、`sendfile`、`link`、`getauxval` 等常不可用，具体支持范围以当前 SDK 与目标版本为准。`epoll` 在 3.6.5/3.9.x 中均默认导出（`LW_CFG_EPOLL_EN=1`），但 `epoll` 与 `poll`/`ppoll` 底层均由 `pselect`（`FD_SETSIZE=2048`）模拟，`epoll` 不支持 `EPOLLET`/`EPOLLRDHUP` 且性能低于 `select`/`poll`，`poll` 异常集仅置 `POLLERR`（无 `POLLHUP`/`POLLRDHUP`）。其中 `getauxval` 在用户态与内核符号表均未导出，`-shared` 链接期不拦截，板端加载报 `[ld] can not find symbol: getauxval`；AArch64 如需探测硬件能力仅可弱引用 `bspInfoHwcap()`（现有 BSP 未置位 `HWCAP_ATOMICS`）。
 - 原生 ELF TLS：SylixOS 加载器未实现标准原生 ELF TLS 重定位（如 `R_AARCH64_TLS*`、`R_X86_64_TPOFF*`）与 `.tdata`/DTV 初始化，仅面向 Go runtime 提供 16B 纯零静态 `PT_TLS` 槽位（`.init_array` 期间 `TPIDR_EL0` 仍为 `0`）。C/C++ 移植与工具链配置须维持 emulated TLS（GCC `--disable-tls` / Clang `-femulated-tls`），具体以当前内核 `elf_loader.c` 与架构 `*Elf.c` 为准。
 - `STT_GNU_IFUNC` / `R_*_IRELATIVE`：加载器不支持 IFUNC 间接重定位。移植含多版本分发的库（如 `libatomic`、`target_clones` 或 configure `try_ifunc`）时须显式关闭，避免宿主机编过而板端加载报 `ERROR_LOADER_RELOCATE`。
 - 非 C / FFI 绑定（Rust/Go/Zig 等）不可照搬 POSIX 原型或 Linux 结构体布局：须对照目标 Base 头文件核对类型宽度、符号性与结构体字段（例如 `struct dirent` 无 `d_ino`/`d_reclen`、`sockaddr*` 带 BSD 首字节 `*_len`、`nl_item` 为 `long`、`kill`/`sigqueue` 首参为 `ULONG`、`fgets` 长度参数为 `size_t`），并比对基线动态符号表（`*at` 族仅新版 ECS 提供、旧基线缺失）。
@@ -33,13 +33,15 @@
 | 64 位堆分配对齐（`ptmalloc3`） | 64 位 `malloc()` 仅保证 `MALLOC_ALIGNMENT = 8`（区别于 Linux 64 位的 16 字节对齐） | 要求 `>= 16B` 对齐（`u128`/SIMD/16B 原子操作等）须走 `posix_memalign` 或在运行时将自然对齐下限设为 8 |
 | `_SC_ARG_MAX` 与 `posix_spawn` 参数上限 | `sysconf(_SC_ARG_MAX)` 返回 `LW_CFG_SHELL_MAX_KEYWORDLEN`（远小于 POSIX 最小值），ARM64 `PAGE_SIZE` 可为 64 KiB；`posix_spawn` 超出 `LW_CFG_SHELL_MAX_PARAMNUM` 项 `argv`/`envp` 时静默截断不报 `E2BIG` | 批处理工具勿按 `ARG_MAX - PAGE_SIZE` 扣减预算；调用侧须限制单次参数个数并自动拆批 |
 | 系统根证书路径 | 目标板通常无 `/etc/ssl`、`/etc/pki`、`/usr/share/ca-certificates`，且 `SSL_CERT_FILE`/`SSL_CERT_DIR` 可能未设或仅设含 bundle 文件的目录 | TLS/证书探测层将 `/lib/jsre/certs/ca-certificates.crt`（及目录 `/lib/jsre/certs`）纳入默认候选并保留环境变量覆盖 |
+| `sys/wait.h` 状态宏非互斥 | `WIFEXITED`（`(s & 0xff00) == 0`）、`WIFSIGNALED`（`(s & 0xff00) != 0`）与 `WIFSTOPPED`（`(s & 0xff0000) != 0`）重叠；子进程暂停（如 `0x110000`）时 `WIFSTOPPED` 与 `WIFEXITED` 同时为真 | 非 C 绑定或包装层判断 `WIFEXITED`/`WIFSIGNALED` 前须先排除 `WIFSTOPPED(s)` |
+| `realpath()` 与 `dl_iterate_phdr` | 3.6.5/3.9.0 的 `sys_realpath()` 仅调 `ioFullFileNameGet` 归一 `.`/`..`，不展开路径内符号链接；双基线均未导出 `dl_iterate_phdr` | 需要真实物理路径须逐级 `readlink` 展开；DWARF 栈回溯符号化（如 `gimli`/libbacktrace）须降级 `dladdr` |
 
 ## 跨架构扩展（含 x86-64）
 
 已有 ARM64 移植项目扩展到 x86-64 或其他架构时，按以下顺序核对并验证。
 
 1. 核对多架构构建与打包配置。检查 `.sycc/config.toml` 的 `[targets]` 与 `[[armory]]` 配置（旧工程核对 `.rlproject/.rlconfig` 的 `platform` 字段、`Makefile` 工具链 `PATH` 追加逻辑、`armory.json` 或 `.armoryrc.json` 以及打包脚本），去掉 `ARM64_GENERIC` 或 `platforms[0]` 硬编码。
-2. 核对静态 ELF、基线符号与 ABI。优先运行 `sycc verify <elf> --base <base> --arch X86_64`；手工复核时用交叉 `readelf -h` 确认 `ELF64` 与 `Advanced Micro Devices X86-64`，并用 `nm -D --undefined-only` 与对应架构 `symbol.c`/`libvpmpdm.so`/`libcextern.so` 求差集确保为空。
+2. 核对静态 ELF、基线符号与 ABI。优先运行 `sycc verify <elf> --base <base> --arch X86_64`；手工或脚本复核时用 `readelf -h` 确认 `ELF64` 与 `Advanced Micro Devices X86-64`，导出基线动态符号须用 `readelf -W --dyn-syms`（勿加 `-s`，GNU `readelf -Ws --dyn-syms` 会混入 `.symtab` 与 `HIDDEN` 符号）；校验 `.so`（禁链 `libvpmpdm.so`）时须从允许集剔除 `libvpmpdm.so` 独占符号（仅放行宿主进程单实例全局符号 `environ` 与 `__gnu_unwind_{object_mutex,seen_objects,unseen_objects}`）。
 3. 排查新激活的架构分支与线程生命周期。检索上游 `__x86_64__`、`cpuid`、`rdtsc`、SSE 和 `long double` 分支，核对其兼容 `-m64 -mno-red-zone -mlong-double-64`（由 `sycc` 或旧 `sylixos.toolchain.cmake` 注入）。同步复核线程 CPU 亲和度与后台线程退出回收逻辑。
 4. 在目标板隔离目录实测。先只读执行 `uname -a`、`modules`、`cat /etc/profile`、`df` 与 `ll /` 确认内核、已加载 `.ko`、`VPROC_EXIT_FORCE` 和可写挂载点。再上传二进制到独立临时目录测试常规路径、x86-64 专属路径和异常退出码，测完删除临时目录。
 
@@ -66,7 +68,7 @@
 
 ### `SOCK_NONBLOCK`、`accept4` 与事件后端
 
-- 历史记录中 `SOCK_NONBLOCK` 与 `accept4` 可能只改 lwIP 状态而未同步 VFS `O_NONBLOCK`。核对 `fcntl` 状态与实际阻塞行为，确认失效时再显式设 `O_NONBLOCK` 或 `FD_CLOEXEC`，勿无条件改写所有描述符。
+- 3.9.1 LTS 与 3.9.0 ECS 双板实测：`socket`/`socketpair`/`pipe2`/`eventfd` 原生支持 `*_NONBLOCK`/`*_CLOEXEC`，且 `accept`/`accept4` 不继承监听 socket 的 `O_NONBLOCK`（旧版本或特定协议族仍以实测为准）。跨版本差异：`pipe2` 非阻塞空读在 3.9.1 LTS 返 `-1/EAGAIN`、在 3.9.0 ECS 返 `0`；`eventfd` 非阻塞空读双基线均置 `EAGAIN` 但返 `0`。
 - 检查事件后端 `POLLIN`、`POLLOUT`、超时、唤醒及 `poll` 是否经 `pselect` 实现，勿伪造就绪或缩短轮询间隔。
 
 ### `VPROC_EXIT_FORCE` 与非主线程 `exit()` 导致 `SIGKILL`/`SIGTERM` 退出状态字污染

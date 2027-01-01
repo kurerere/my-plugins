@@ -27,6 +27,7 @@ python -B colab_strata.py status
 
 # 一键启动（默认 --access auto 自动走 Tailscale + tag:colab-strata，可选 --pi-host 联动同步远端 pi）
 python -B colab_strata.py up --model CHiPS-Ultra --context 256k --pi-host <ssh-host>
+python -B colab_strata.py up --model CHiPS-Q8_0 --context 256k --pi-host <ssh-host>
 python -B colab_strata.py up --model CHiPS-UD-Q4_K_XL --pi-host <ssh-host>
 
 # 原地重部署（不销毁实例、免重下已存在的权重；可用于切换接入模式或测 --kv q8_0）
@@ -66,5 +67,8 @@ python -B colab_strata.py tailscale-cleanup
   - 原生块缩放 MXFP4 MMA / Wave-2/3 / FP8 KV 仅 Blackwell `sm_120a`（`G4`）开启；A100 `sm_80` 走 `int8 dp4a` 且复用 RTX 3090 调度表。
   - 单用户不要开 `--parallel > 1`（引擎会强制 `drafting off` 关闭 DMTP-5，单路速度腰斩）。
   - 原生仅 4 个思考状态：`off`/`none`、`low`、`high`（默认）、`max`（`medium` 映射到 `high`）；会话中切换真实档位会改动前缀 `[MODEL_SETTINGS]` 触发全量 prefill。
+- `Muse-Glimmer-1.5-30B`：
+  - `colab_strata.py` 中 Glimmer 权重已默认指向 Kujirachan CHiPS V3（2026-12-29，在 V2 仓库原地更新，远端文件名保留 `-V2-`，本地沿用规范名），下载与复用均执行流式 SHA-256 校验；V3 修复了工具参数 JSON 数组后的闭合标签缺失问题。
+  - A100/G4 近无损推荐 `CHiPS-Q8_0`（27.58 GiB，256k + DFlash-2 实测 decode ~90 tok/s，TTFT ~745 ms）。
 - 速率排查口径：远端引擎日志反映纯 GPU decode 速度；`pi-cc-extensions` 的 `avg tok/s` 为包含工具执行、网络与 prefill 的整段墙钟均值。
 - 公有云合规：Colab 仅处理脱敏数据，不上传未脱敏保密源码或真实内网凭据。

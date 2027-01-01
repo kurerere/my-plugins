@@ -39,7 +39,7 @@ python -B colab_strata.py deploy --model CHiPS-UD-Q4_K_XL --context 256k --kv q8
 python -B colab_strata.py connect-magpie
 python -B colab_strata.py connect-pi --ssh-host <ssh-host>
 
-# 停机销毁并清理 Tailscale 控制面节点（务必核验 remaining_runtimes=[] 与 remaining=[]）
+# 停机销毁并清理 Tailscale 控制面节点与本地 Magpie 供应商（务必核验 remaining_runtimes=[]、remaining=[] 与 magpie_provider_cleanup.remaining=false）
 python -B colab_strata.py down
 
 # 仅清理 Tailscale 控制面残留节点
@@ -64,13 +64,13 @@ python -B gcp_strata.py down
 ### 2. 抢卡、换卡与停机清理
 - 已有在线实例时切卡，应先 `provision --fresh --specs ...` 试抢；若报 `FAILED_PRECONDITION`，既可能是区域无库存也可能是账号高端 GPU 并发上限为 1，未经用户确认禁止先销毁在线实例。
 - 仅探测单一稀缺卡型库存（如 Colab G4）时，必须显式传 `--specs G4:SHAPE_STANDARD --retries 1`，避免默认 specs 自动回退抢到 A100/L4 产生意外计费；若抢到稀缺卡应先回报配置并确认部署或 `down`，不擅自释放或静默闲置。
-- `down` 必须双重清理并核验双端 0 残留：先远端 `tailscale logout`，销毁 Colab runtime 后再调控制面 `DELETE /api/v2/device/{id}` 并二次拉取设备列表确认 `remaining == []`。
+- `down` 必须三端清理并复核 0 残留：先远端 `tailscale logout`，销毁 Colab runtime 后调控制面 `DELETE /api/v2/device/{id}` 并二次拉取设备列表确认 `remaining == []`，同时调用 `magpie.com provider rm` 移除本地 Magpie 对应的远程供应商并复核 `magpie_provider_cleanup.remaining == false`（`gcp_strata.py stop` / `down` 同理；下次 `up` / `connect-magpie` 会自动重建）。
 - Colab 闲置 60–90 分钟会自动回收清盘，不用时及时 `down` 停计费。
 
 ### 3. 远端 `pi` 与本地 Magpie 边界
 - 远端主机登录 shell 可能为 `zsh`，通过 SSH 执行多行 Python 时必须 base64 编码脚本并通过 `stdin` 传 JSON payload，避免 `zsh` 解析花括号报错及命令行泄露密钥。
 - `pi` 配置文件位于 `~/.pi/agent/models.json`（权限 `0600`）与 `~/.pi/agent/settings.json`（增量更新，保留已有 `packages` 等字段）；若已打开的 `pi` 会话缓存了旧地址，在会话内执行 `/model` 重新选中模型即可无损重载。
-- 所有 Magpie 变更只走 `magpie.com` CLI，只维护独立的远程供应商（默认 `colab-strata`），不触碰本地 `strata` 及未指定 agent 的模型指向。
+- 所有 Magpie 变更只走 `magpie.com` CLI，只维护独立的远程供应商（默认 `colab-strata`），不触碰本地 `strata` 及未指定 agent 的模型指向；停机时直接移除该远程供应商（非仅 `off` 留存），且内置拒绝删除本地 `strata` 保护。
 
 ### 4. 模型与性能实测边界
 - `NemoChonk-Nano-95B-A7B`：

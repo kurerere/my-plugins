@@ -1,0 +1,70 @@
+---
+name: colab-strata
+description: >-
+  管理通过 Google Colab GPU 运行 Strata 远程推理服务并接入 Tailscale、本地 Magpie 与远端 pi 的自动化环境（colab_strata.py）。
+  触发场景：启停/状态巡检/切换 Colab GPU 实例（A100/G4/H100/L4）、部署或切换 NemoChonk 或 Muse-Glimmer-1.5-30B 无审查模型、同步本地 Magpie 远程供应商或远端主机 pi、排查 Colab Tailscale 用户态连通/ACL 隔离/控制面残留节点、分析远端 Strata 延迟与吞吐。
+  不用于本地 localhost:8080 的 Strata 模型管理（不改本地 strata 供应商与本地切换配置），也不用于 SylixOS 开发板任务。
+---
+
+# Colab + Strata 远程推理运维
+
+## 工具入口与凭据边界
+
+- 脚本目录由 `colab_strata.py`（主 CLI：`models` / `provision` / `deploy` / `connect-magpie` / `connect-pi` / `up` / `status` / `tailscale-cleanup` / `down`）、`colab-mcp-proxy.py`（Colab 官方托管 MCP stdio 代理）和 `workflow.py`（编排脚本）组成，零第三方依赖，运行时加 `-B` 避免残留 `__pycache__`。
+- 凭据与状态文件（严禁打印明文）：
+  - Colab OAuth：`~/.config/colab-mcp/credentials.json`
+  - 运行状态：`~/.config/colab-strata/state.json`
+  - Tailscale 控制面 API Key：环境变量 `TAILSCALE_API_KEY`（Windows 下同时兜底读取用户/系统注册表，兼容 `~/.config/colab-strata/tailscale.json`）
+
+## 常用命令
+
+```powershell
+# 查看已注册模型（nemochonk / glimmer）与默认卡型顺位
+python -B colab_strata.py models
+
+# 检查在线实例、端点健康与 Magpie 状态
+python -B colab_strata.py status
+
+# 一键启动（默认 --access auto 自动走 Tailscale + tag:colab-strata，可选 --pi-host 联动同步远端 pi）
+python -B colab_strata.py up --model CHiPS-Ultra --context 256k --pi-host <ssh-host>
+python -B colab_strata.py up --model CHiPS-UD-Q4_K_XL --pi-host <ssh-host>
+
+# 原地重部署（不销毁实例、免重下已存在的权重；可用于切换接入模式或测 --kv q8_0）
+python -B colab_strata.py deploy --model CHiPS-Ultra --context 256k
+
+# 单独同步本地 Magpie 或远端 pi
+python -B colab_strata.py connect-magpie
+python -B colab_strata.py connect-pi --ssh-host <ssh-host>
+
+# 停机销毁并清理 Tailscale 控制面节点（务必核验 remaining_runtimes=[] 与 remaining=[]）
+python -B colab_strata.py down
+
+# 仅清理 Tailscale 控制面残留节点
+python -B colab_strata.py tailscale-cleanup
+```
+
+## 关键架构约定与踩坑边界
+
+### 1. Tailscale 用户态接入与安全隔离
+- Colab 容器无 `/dev/net/tun` 且无 `CAP_NET_ADMIN`，禁止调用 `strata launch --access tailscale`（会因 bind `100.x.y.z` 报 `EADDRNOTAVAIL`）。正确方式是安装官方静态 `tailscale`/`tailscaled`，以 `--tun=userspace-networking --socket=/tmp/tailscaled.sock` 启动，Strata 用 `--access local` 监听空闲端口（自动避开 Colab 占用的 `8080`，通常落 `8081`），由 netstack 透传端口，不通时自动回退 `tailscale serve --bg --http=80`。
+- 节点必须绑定隔离标签（默认 `tag:colab-strata`），ACL 仅放行授权来源单向访问推理端口（`tcp:80`、`tcp:8080-8099`）且 Colab 零出站权限；不要去掉默认 tag，否则公有云容器会落入普通成员组暴露内网并导致带 tag 的远端主机入站被 ACL 丢弃。
+- `auth_key` 须经 `0600` 临时文件通过 `--auth-key=file:...` 传入并在 `finally` 中删除；原地重登须先 `serve reset` + `logout` 再 `--force-reauth`，避免复用旧节点身份与旧 tag。
+- Magpie 与远端 `pi` 一律写入固定 MagicDNS 地址（`http://<hostname>.<tailnet>.ts.net:<port>`），避免换卡换 IP 后已打开的客户端断连；`deploy` 阶段健康探测直连新 `http://<tailscale_ip>:<port>` 避开短 TTL DNS 缓存。
+
+### 2. 抢卡、换卡与停机清理
+- 已有在线实例时切卡，应先 `provision --fresh --specs ...` 试抢；若报 `FAILED_PRECONDITION`，既可能是区域无库存也可能是账号高端 GPU 并发上限为 1，未经用户确认禁止先销毁在线实例。
+- `down` 必须双重清理并核验双端 0 残留：先远端 `tailscale logout`，销毁 Colab runtime 后再调控制面 `DELETE /api/v2/device/{id}` 并二次拉取设备列表确认 `remaining == []`。
+- Colab 闲置 60–90 分钟会自动回收清盘，不用时及时 `down` 停计费。
+
+### 3. 远端 `pi` 与本地 Magpie 边界
+- 远端主机登录 shell 可能为 `zsh`，通过 SSH 执行多行 Python 时必须 base64 编码脚本并通过 `stdin` 传 JSON payload，避免 `zsh` 解析花括号报错及命令行泄露密钥。
+- `pi` 配置文件位于 `~/.pi/agent/models.json`（权限 `0600`）与 `~/.pi/agent/settings.json`（增量更新，保留已有 `packages` 等字段）；若已打开的 `pi` 会话缓存了旧地址，在会话内执行 `/model` 重新选中模型即可无损重载。
+- 所有 Magpie 变更只走 `magpie.com` CLI，只维护独立的远程供应商（默认 `colab-strata`），不触碰本地 `strata` 及未指定 agent 的模型指向。
+
+### 4. 模型与性能实测边界
+- `NemoChonk-Nano-95B-A7B`：
+  - 原生块缩放 MXFP4 MMA / Wave-2/3 / FP8 KV 仅 Blackwell `sm_120a`（`G4`）开启；A100 `sm_80` 走 `int8 dp4a` 且复用 RTX 3090 调度表。
+  - 单用户不要开 `--parallel > 1`（引擎会强制 `drafting off` 关闭 DMTP-5，单路速度腰斩）。
+  - 原生仅 4 个思考状态：`off`/`none`、`low`、`high`（默认）、`max`（`medium` 映射到 `high`）；会话中切换真实档位会改动前缀 `[MODEL_SETTINGS]` 触发全量 prefill。
+- 速率排查口径：远端引擎日志反映纯 GPU decode 速度；`pi-cc-extensions` 的 `avg tok/s` 为包含工具执行、网络与 prefill 的整段墙钟均值。
+- 公有云合规：Colab 仅处理脱敏数据，不上传未脱敏保密源码或真实内网凭据。

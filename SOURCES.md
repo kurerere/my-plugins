@@ -11,6 +11,7 @@
 - `acoinfo-create-issure` 整理自 ecs_bugs 工作区的 Bug issue 文档模板与提单约定。
 - `sylixos-skill-audit` 用于复盘近期 Antigravity 与 Claude Code 会话中 `sylixos`/`sydb` 的缺陷与低效环节，在优化前后执行定量 A/B 对比验证后同步更新 `sylixos` 技能。
 - `sycc` 自 `sylixos` 拆分独立，维护纯 Rust 交叉编译工具集 `sycc`（`.sycc/config.toml`、命名多 Profile、分层只读依赖、`compile-db`、离线 ELF/ABI 校验及 Armory 打包发布）的用法与 ABI 边界。
+- `colab-strata` 整理自 Google Colab + Strata 远程推理自动化环境实践，覆盖 Tailscale 用户态接入与隔离、MagicDNS 固定入口、关机双端零残留清理、远端 `pi` 同步及 NemoChonk 引擎边界，已剥离具体个人主机名、tailnet 后缀与本地路径。
 
 Matt、飞书、Impeccable、Archify、shadcn 等第三方原版继续从原来源安装，不重复发布。`rag-smart-qa` 来源为本地 Hermes（AcoPilot 内置）技能库，不在本仓库维护，已安装的全局版本保留。
 

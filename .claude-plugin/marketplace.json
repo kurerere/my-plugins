@@ -38,6 +38,15 @@
       "skills": [
         "./skills/stitch-sync"
       ]
+    },
+    {
+      "name": "ops",
+      "description": "云端 GPU 推理与远程运维",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/colab-strata"
+      ]
     }
   ]
 }

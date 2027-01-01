@@ -63,6 +63,7 @@ python -B gcp_strata.py down
 
 ### 2. 抢卡、换卡与停机清理
 - 已有在线实例时切卡，应先 `provision --fresh --specs ...` 试抢；若报 `FAILED_PRECONDITION`，既可能是区域无库存也可能是账号高端 GPU 并发上限为 1，未经用户确认禁止先销毁在线实例。
+- 仅探测单一稀缺卡型库存（如 Colab G4）时，必须显式传 `--specs G4:SHAPE_STANDARD --retries 1`，避免默认 specs 自动回退抢到 A100/L4 产生意外计费；若抢到稀缺卡应先回报配置并确认部署或 `down`，不擅自释放或静默闲置。
 - `down` 必须双重清理并核验双端 0 残留：先远端 `tailscale logout`，销毁 Colab runtime 后再调控制面 `DELETE /api/v2/device/{id}` 并二次拉取设备列表确认 `remaining == []`。
 - Colab 闲置 60–90 分钟会自动回收清盘，不用时及时 `down` 停计费。
 
@@ -86,6 +87,8 @@ python -B gcp_strata.py down
   - Strata 0.2.48 `glimmer_have()` 对已落盘本地文件仅检字节数不检 SHA-256，而 CHiPS V1/V2/V3 字节数一致；下载与复用必须执行流式 SHA-256 校验，以免误沿用旧权重。
   - `Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V3-Basalt` 仅适用于 Basalt + Blackwell 显卡，不适用于 Strata 或 A100。
 - 速率排查口径：远端引擎日志反映纯 GPU decode 速度；`pi-cc-extensions` 的 `avg tok/s` 为包含工具执行、网络与 prefill 的整段墙钟均值。
+- Glimmer `--temp 0` 压测口径陷阱：`Q8_0` / `Q6_K` 在 `--temp 0`（greedy）下会触发 `bp_head.exact_argmax`（A100 上 `lm_head` ~13.75 ms），而正常服务 `temp=1.0`（`AllRaw`）直接走 matmul（~1 ms）；做 `Q8_0`/`Q6_K` 吞吐对比时须区分 greedy 校验与正常服务耗时。
+- Colab MCP 与源码编译/组件接入边界：单次 `execute_code` 存在约 180s 后端超时（超时会触发 `DEADLINE_EXCEEDED` / `KeyboardInterrupt`），源码编译或长压测须用 `start_new_session=True` 后台进程加状态轮询，或按 60–120s 分批；稀疏克隆 Strata 含顶层文件（如 `engine/CMakeLists.txt`）时 `git sparse-checkout set` 须加 `--no-cone`；本地组件 pin 位于 `<shape_root>/.updates/state.json`（非 `update-state.json`），`strata launch --set` 对引擎 CLI 参数用小写横杠（如 `draft-k=8`）、环境变量用全大写（如 `STRATA_GLIMMER_SLOT_CACHE_MIB=32768`）。
 - 公有云合规：Colab 仅处理脱敏数据，不上传未脱敏保密源码或真实内网凭据。
 
 ### 5. GCP G4（RTX PRO 6000）约束与排障边界

@@ -2,7 +2,7 @@
 name: colab-strata
 description: >-
   管理通过 Google Colab GPU 与 GCP G4（RTX PRO 6000 Blackwell）运行 Strata 远程推理服务并接入 Tailscale、本地 Magpie 与远端 pi 的自动化环境（colab_strata.py / gcp_strata.py）。
-  触发场景：启停/状态巡检/切换 Colab GPU 实例（A100/G4/H100/L4）或 GCP G4 Spot + Hyperdisk 实例、部署或切换 NemoChonk 或 Muse-Glimmer-1.5-30B 无审查模型、排查 GCP GPU 配额锁死与支持工单路径、同步本地 Magpie 远程供应商或远端主机 pi、排查 Tailscale 连通/ACL 隔离/控制面残留节点、分析远端 Strata 延迟与吞吐。
+  触发场景：启停/状态巡检/切换 Colab GPU 实例（A100 80G/G4/H100）或 GCP G4 Spot + Hyperdisk 实例、部署或切换 NemoChonk 或 Muse-Glimmer-1.5-30B 无审查模型、排查 GCP GPU 配额锁死与支持工单路径、同步本地 Magpie 远程供应商或远端主机 pi、排查 Tailscale 连通/ACL 隔离/控制面残留节点、分析远端 Strata 延迟与吞吐。
   不用于本地 localhost:8080 的 Strata 模型管理（不改本地 strata 供应商与本地切换配置），也不用于 SylixOS 开发板任务。
 ---
 
@@ -62,8 +62,9 @@ python -B gcp_strata.py down
 - Magpie 与远端 `pi` 一律写入固定 MagicDNS 地址（`http://<hostname>.<tailnet>.ts.net:<port>`），避免换卡换 IP 后已打开的客户端断连；`deploy` 阶段健康探测直连新 `http://<tailscale_ip>:<port>` 避开短 TTL DNS 缓存。
 
 ### 2. 抢卡、换卡与停机清理
+- 默认起步卡型固定为 A100 80G（`A100:SHAPE_HIGHMEM`），全模型默认顺位为 `A100:SHAPE_HIGHMEM,G4:SHAPE_STANDARD,H100:SHAPE_STANDARD`（默认不再分配 A100 40G `A100:SHAPE_STANDARD` 或 L4；传 `--accelerator A100` / `--specs A100` 同样默认解析为 `A100:SHAPE_HIGHMEM`）。
 - 已有在线实例时切卡，应先 `provision --fresh --specs ...` 试抢；若报 `FAILED_PRECONDITION`，既可能是区域无库存也可能是账号高端 GPU 并发上限为 1，未经用户确认禁止先销毁在线实例。
-- 仅探测单一稀缺卡型库存（如 Colab G4）时，必须显式传 `--specs G4:SHAPE_STANDARD --retries 1`，避免默认 specs 自动回退抢到 A100/L4 产生意外计费；若抢到稀缺卡应先回报配置并确认部署或 `down`，不擅自释放或静默闲置。
+- 仅探测单一稀缺卡型库存（如 Colab G4）时，必须显式传 `--specs G4:SHAPE_STANDARD --retries 1`，避免默认 specs 自动回退抢到 A100 80G/H100 产生意外计费；若抢到稀缺卡应先回报配置并确认部署或 `down`，不擅自释放或静默闲置。
 - `down` 必须三端清理并复核 0 残留：先远端 `tailscale logout`，销毁 Colab runtime 后调控制面 `DELETE /api/v2/device/{id}` 并二次拉取设备列表确认 `remaining == []`，同时调用 `magpie.com provider rm` 移除本地 Magpie 对应的远程供应商并复核 `magpie_provider_cleanup.remaining == false`（`gcp_strata.py stop` / `down` 同理；下次 `up` / `connect-magpie` 会自动重建）。
 - Colab 闲置 60–90 分钟会自动回收清盘，不用时及时 `down` 停计费。
 

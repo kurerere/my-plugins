@@ -1,8 +1,8 @@
 ---
 name: colab-strata
 description: >-
-  管理通过 Google Colab GPU 运行 Strata 远程推理服务并接入 Tailscale、本地 Magpie 与远端 pi 的自动化环境（colab_strata.py）。
-  触发场景：启停/状态巡检/切换 Colab GPU 实例（A100/G4/H100/L4）、部署或切换 NemoChonk 或 Muse-Glimmer-1.5-30B 无审查模型、同步本地 Magpie 远程供应商或远端主机 pi、排查 Colab Tailscale 用户态连通/ACL 隔离/控制面残留节点、分析远端 Strata 延迟与吞吐。
+  管理通过 Google Colab GPU 与 GCP G4（RTX PRO 6000 Blackwell）运行 Strata 远程推理服务并接入 Tailscale、本地 Magpie 与远端 pi 的自动化环境（colab_strata.py / gcp_strata.py）。
+  触发场景：启停/状态巡检/切换 Colab GPU 实例（A100/G4/H100/L4）或 GCP G4 Spot + Hyperdisk 实例、部署或切换 NemoChonk 或 Muse-Glimmer-1.5-30B 无审查模型、排查 GCP GPU 配额锁死与支持工单路径、同步本地 Magpie 远程供应商或远端主机 pi、排查 Tailscale 连通/ACL 隔离/控制面残留节点、分析远端 Strata 延迟与吞吐。
   不用于本地 localhost:8080 的 Strata 模型管理（不改本地 strata 供应商与本地切换配置），也不用于 SylixOS 开发板任务。
 ---
 
@@ -11,6 +11,7 @@ description: >-
 ## 工具入口与凭据边界
 
 - 脚本目录由 `colab_strata.py`（主 CLI：`models` / `provision` / `deploy` / `connect-magpie` / `connect-pi` / `up` / `status` / `tailscale-cleanup` / `down`）、`colab-mcp-proxy.py`（Colab 官方托管 MCP stdio 代理）和 `workflow.py`（编排脚本）组成，零第三方依赖，运行时加 `-B` 避免残留 `__pycache__`。
+- GCP 入口为同目录 `gcp_strata.py`（子命令：`models` / `quotas` / `create` / `start` / `stop` / `deploy` / `connect-magpie` / `connect-pi` / `up` / `status` / `tailscale-cleanup` / `down`），复用 `colab_strata.py` 与 `~/.config/colab-mcp/credentials.json`（需含 `cloud-platform` scope），独立状态与专用 SSH 密钥位于 `~/.config/gcp-strata/`。
 - 凭据与状态文件（严禁打印明文）：
   - Colab OAuth：`~/.config/colab-mcp/credentials.json`
   - 运行状态：`~/.config/colab-strata/state.json`
@@ -42,6 +43,13 @@ python -B colab_strata.py down
 
 # 仅清理 Tailscale 控制面残留节点
 python -B colab_strata.py tailscale-cleanup
+
+# GCP G4：查询配额与可用区、一键建机/开机部署、停机保盘、变配开机与删机
+python -B gcp_strata.py quotas
+python -B gcp_strata.py up --model CHiPS-Q8_0 --context 256k --pi-host <ssh-host>
+python -B gcp_strata.py stop
+python -B gcp_strata.py start --machine g4-standard-24
+python -B gcp_strata.py down
 ```
 
 ## 关键架构约定与踩坑边界
@@ -70,5 +78,13 @@ python -B colab_strata.py tailscale-cleanup
 - `Muse-Glimmer-1.5-30B`：
   - `colab_strata.py` 中 Glimmer 权重已默认指向 Kujirachan CHiPS V3（2026-12-29，在 V2 仓库原地更新，远端文件名保留 `-V2-`，本地沿用规范名），下载与复用均执行流式 SHA-256 校验；V3 修复了工具参数 JSON 数组后的闭合标签缺失问题。
   - A100/G4 近无损推荐 `CHiPS-Q8_0`（27.58 GiB，256k + DFlash-2 实测 decode ~90 tok/s，TTFT ~745 ms）。
+  - Strata 0.2.48 `glimmer_have()` 对已落盘本地文件仅检字节数不检 SHA-256，而 CHiPS V1/V2/V3 字节数一致；下载与复用必须执行流式 SHA-256 校验，以免误沿用旧权重。
+  - `Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V3-Basalt` 仅适用于 Basalt + Blackwell 显卡，不适用于 Strata 或 A100。
 - 速率排查口径：远端引擎日志反映纯 GPU decode 速度；`pi-cc-extensions` 的 `avg tok/s` 为包含工具执行、网络与 prefill 的整段墙钟均值。
 - 公有云合规：Colab 仅处理脱敏数据，不上传未脱敏保密源码或真实内网凭据。
+
+### 5. GCP G4（RTX PRO 6000）约束与排障边界
+- 存储：G4 系列不支持传统 Persistent Disk（`pd-standard` / `pd-balanced` / `pd-ssd` / `pd-extreme`），启动盘与权重盘必须用 `hyperdisk-balanced`（设 `autoDelete: false` 实现关机保盘）；停机 API 需显式传 `discardLocalSsd=true`。旧版 `compute.v1.regions.get` 不返回 Hyperdisk 与 RTX PRO 6000 配额，须在 Console Quotas 页核查。
+- 机型与可用区：亚太已确认 `asia-east1-a`（台湾，`asia-east1-b` 无 G4）和 `asia-northeast1-b`（东京）提供 G4；`g4-standard-6/12/24` 为 1/8、1/4、1/2 切分卡，`g4-standard-48` 为整卡 96GB + 180GB RAM。创建实例时不可禁用默认 Service Account（驱动鉴权依赖）；Blackwell 强制 NVIDIA 575.51+ Open Kernel Module。
+- 网络与共存隔离：挂 `gcp-strata-deny-public-ingress` 全拒公网入站；继续打 `tag:colab-strata` 复用零出站 ACL（已放行 `tcp:80`、`tcp:8080-8099`，无需改 ACL）。VM 侧独立 `sshd-gcp-strata` 仅监听 `tailscale0:8099`（仅公钥），Strata 监听 `8081`；Tailscale 主机名、Magpie 供应商与远端 `pi` 均独立命名为 `gcp-strata`，与 `colab-strata` 共存。
+- GPU 配额 `0 到 0` 风控排查：实付账单为 0 美元（纯赠金抵扣、无真实付款记录）的正式付费账号，其 GPU 自助提额会被锁在 `0 到 0`（非 GPU 功能正常）。Basic 支持方案下无法建技术工单，免费结算支持助理首轮可能误推 `project_quota_increase`（仅提高项目数量上限，非 GPU 配额），应明确要求转人工 → 选「这是新的问题」→ 展开「更多」走 **Email** 离线提单。

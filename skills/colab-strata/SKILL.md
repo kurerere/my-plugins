@@ -26,14 +26,14 @@ python -B colab_strata.py models
 # 检查在线实例、端点健康与 Magpie 状态
 python -B colab_strata.py status
 
-# 一键启动（默认 --access auto 自动走 Tailscale + tag:colab-strata，可选 --pi-host 联动同步远端 pi）
+# 一键启动（默认 --access auto 自动走 Tailscale + tag:colab-strata，A100 上默认 --sm80-patch auto 自动启用补丁引擎并缓存）
 python -B colab_strata.py up --model CHiPS-Ultra --context 256k --pi-host <ssh-host>
 python -B colab_strata.py up --model CHiPS-Q8_0 --context 256k --pi-host <ssh-host>
-python -B colab_strata.py up --model CHiPS-UD-Q4_K_XL --pi-host <ssh-host>
+python -B colab_strata.py up --model CHiPS-UD-Q4_K_XL --context 256k --kv q8_0 --draft-k 8 --pi-host <ssh-host>
 
-# 原地重部署（不销毁实例、免重下已存在的权重；可用于切换接入模式、--kv q8_0 或 --slot-cache-mib，Glimmer 默认 32768 MiB，传 0 关闭）
+# 原地重部署（不销毁实例、免重下已存在的权重；Glimmer 默认 --slot-cache-mib 32768、--sm80-patch auto，传 off/0 关闭，--sm80-rebuild 强制重编）
 python -B colab_strata.py deploy --model CHiPS-Ultra --context 256k
-python -B colab_strata.py deploy --model CHiPS-UD-Q4_K_XL --context 256k --kv q8_0 --slot-cache-mib 32768
+python -B colab_strata.py deploy --model CHiPS-UD-Q4_K_XL --context 256k --kv q8_0 --slot-cache-mib 32768 --draft-k 8
 
 # 单独同步本地 Magpie 或远端 pi
 python -B colab_strata.py connect-magpie
@@ -78,10 +78,11 @@ python -B gcp_strata.py down
   - 原生仅 4 个思考状态：`off`/`none`、`low`、`high`（默认）、`max`（`medium` 映射到 `high`）；会话中切换真实档位会改动前缀 `[MODEL_SETTINGS]` 触发全量 prefill。
 - `Muse-Glimmer-1.5-30B`：
   - `colab_strata.py` 中 Glimmer 权重已默认指向 Kujirachan CHiPS V3（2026-12-29，在 V2 仓库原地更新，远端文件名保留 `-V2-`，本地沿用规范名），下载与复用均执行流式 SHA-256 校验；V3 修复了工具参数 JSON 数组后的闭合标签缺失问题。
-  - A100 实测性能边界（`strata-glimmer 0.1.99`，`sm_80`）：
-    - `CHiPS-Q8_0`（27.58 GiB）：单轮验证 ~58.6 ms（其中 `bp_head=1` 占 13.75 ms），短上下文中位 ~91 tok/s，100k+ 低接受率跌至 40–55 tok/s。
-    - `CHiPS-UD-Q4_K_XL`（14.60 GiB）+ `--kv q8_0` + `--slot-cache-mib 32768`（显存 20.6 GiB）：单轮降至 ~34.7 ms（快 1.69x，`lm_head` 0.94 ms），无 suffix 低接受率底线从 29.2 提至 64.1 tok/s（+120%），短突发 203–232 tok/s，256-tok 中文/代码实测 86–93 tok/s；`--draft-k 8` 约再快 5%。
-    - 瓶颈备注：`strata-glimmer 0.1.99` 的 Ampere `tiled86` 核仅匹配 `sm_86` 未覆盖 A100 `sm_80`，`Q4_K` 在 A100 上实测带宽约 609 GB/s（约 30% HBM2e）；多客户端混用须保持 `--slot-cache-mib`（默认 32768 MiB）避免长上下文 KV 互踢。
+  - A100 实测性能边界（`sm_80`）：
+    - 原版 `strata-glimmer 0.1.99` 未将 `tiled86` 与 `splitk>=108` 覆盖到 A100 `sm_80`，`Q4_K` 带宽仅约 609–620 GB/s（约 30% HBM2e）。`CHiPS-Q8_0`（27.58 GiB）常规服务（`temp=1.0`）单轮约 46.3 ms（`--temp 0` 下因 `bp_head=1` 约 58.6 ms），短上下文中位 ~91 tok/s，100k+ 低接受率跌至 40–55 tok/s；未打补丁的 `CHiPS-UD-Q4_K_XL`（14.60 GiB）+ `--kv q8_0` 单轮约 34.7 ms（短突发 203–232 tok/s，256-tok 中文/代码 86–93 tok/s）。
+    - `colab_strata.py` 已内置零精度损失 `sm_80` 12 行补丁（默认 `--sm80-patch auto`，仅 `compute_cap == 8.0` 生效，支持 `--sm80-patch on|off`、`--sm80-rebuild` 与 `--draft-k 4|7|8|15`）：首次在远端后台编译（保留精确 BF16 prefill），按 Strata 原生本地组件规范写入 `~/.local/share/strata/components/shapes/glimmer/engine/<folder>/` 与 `.updates/state.json` `engine.pinned`，启动时设 `STRATA_NO_AUTO_UPDATE=1` 防止自动更新覆盖；同时以 `xz` 压缩缓存到本机 `~/.config/colab-strata/cache/glimmer-sm80/`，后续开机分片校验秒传免重编，补丁锚点不匹配时 `auto` 自动回退原版。
+    - 补丁版 `sm_80` 实测（`--temp 0` 100% greedy token 一致）：`UD-Q4_K_XL`（`suffix=0`, 192 tok）`70.04 → 90.83 (k=15) / 92.11 tok/s (k=8)`（+31.5%，`qt=12` 带宽 `620.5 → 876.5 GB/s`），`suffix=1` `154.93 → 216.45 tok/s (k=8)`（+39.7%），64K 上下文 decode `31.44 → 42.48 tok/s`（+35.1%，prefill `23.34s → 20.07s`）；`CHiPS-Q8_0` `43.14 → 47.09 tok/s`（+9.2%）；`CHiPS-UD-Q6_K_XL`（24.44 GiB，KL 0.00034）按源码推算补丁后相对原版 `Q8_0` 约 +30%～40%（`tiled86` 暂未融合 `Q6_K` 的 FFN/QKVG），原版下仅约 0%～+10%。
+    - 多客户端混用须保持 `--slot-cache-mib`（默认 32768 MiB）避免长上下文 KV 互踢。
   - Strata 0.2.48 `glimmer_have()` 对已落盘本地文件仅检字节数不检 SHA-256，而 CHiPS V1/V2/V3 字节数一致；下载与复用必须执行流式 SHA-256 校验，以免误沿用旧权重。
   - `Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V3-Basalt` 仅适用于 Basalt + Blackwell 显卡，不适用于 Strata 或 A100。
 - 速率排查口径：远端引擎日志反映纯 GPU decode 速度；`pi-cc-extensions` 的 `avg tok/s` 为包含工具执行、网络与 prefill 的整段墙钟均值。

@@ -39,6 +39,11 @@ python -B colab_strata.py deploy --model CHiPS-UD-Q4_K_XL --context 256k --kv q8
 python -B colab_strata.py connect-magpie
 python -B colab_strata.py connect-pi --ssh-host <ssh-host>
 
+# 管理低频 execute_code 保活（Windows 计划任务 ColabStrataKeepalive，默认每 600s 一次、上限 6h）
+python -B colab_strata.py keepalive start
+python -B colab_strata.py keepalive status
+python -B colab_strata.py keepalive stop
+
 # 停机销毁并清理 Tailscale 控制面节点与本地 Magpie 供应商（务必核验 remaining_runtimes=[]、remaining=[] 与 magpie_provider_cleanup.remaining=false）
 python -B colab_strata.py down
 
@@ -66,7 +71,7 @@ python -B gcp_strata.py down
 - 已有在线实例时切卡，应先 `provision --fresh --specs ...` 试抢；若报 `FAILED_PRECONDITION`，既可能是区域无库存也可能是账号高端 GPU 并发上限为 1，未经用户确认禁止先销毁在线实例。
 - 仅探测单一稀缺卡型库存（如 Colab G4）时，必须显式传 `--specs G4:SHAPE_STANDARD --retries 1`，避免默认 specs 自动回退抢到 A100 80G/H100 产生意外计费；若抢到稀缺卡应先回报配置并确认部署或 `down`，不擅自释放或静默闲置。
 - `down` 必须三端清理并复核 0 残留：先远端 `tailscale logout`，销毁 Colab runtime 后调控制面 `DELETE /api/v2/device/{id}` 并二次拉取设备列表确认 `remaining == []`，同时调用 `magpie.com provider rm` 移除本地 Magpie 对应的远程供应商并复核 `magpie_provider_cleanup.remaining == false`（`gcp_strata.py stop` / `down` 同理；下次 `up` / `connect-magpie` 会自动重建）。
-- Colab 闲置 60–90 分钟会自动回收清盘，不用时及时 `down` 停计费。
+- Colab 闲置 60–90 分钟会自动回收清盘（纯走 Tailscale 无 `execute_code` 活动时实测约 20–30 分钟就可能被判空闲回收）；Windows 下 `up` 默认通过原生计划任务 `ColabStrataKeepalive` + `pythonw.exe` 每 10 分钟执行单次 `keepalive beat`（零常驻进程、不受终端/Job Object 关闭影响，默认 6 小时安全上限防忘关扣费，到期/实例回收/`down` 均自动卸载计划任务，可用 `--no-keepalive` / `--keepalive-hours` 调整）。不用时及时 `down` 停计费。
 
 ### 3. 远端 `pi` 与本地 Magpie 边界
 - 远端主机登录 shell 可能为 `zsh`，通过 SSH 执行多行 Python 时必须 base64 编码脚本并通过 `stdin` 传 JSON payload，避免 `zsh` 解析花括号报错及命令行泄露密钥。
@@ -90,7 +95,7 @@ python -B gcp_strata.py down
   - `Muse-Glimmer-1.5-30B-CHiPS-Abliterated-V3-Basalt` 仅适用于 Basalt + Blackwell 显卡，不适用于 Strata 或 A100。
 - 速率排查口径：远端引擎日志反映纯 GPU decode 速度；`pi-cc-extensions` 的 `avg tok/s` 为包含工具执行、网络与 prefill 的整段墙钟均值。
 - Glimmer `--temp 0` 压测口径陷阱：`Q8_0` / `Q6_K` 在 `--temp 0`（greedy）下会触发 `bp_head.exact_argmax`（A100 上 `lm_head` ~13.75 ms），而正常服务 `temp=1.0`（`AllRaw`）直接走 matmul（~1 ms）；做 `Q8_0`/`Q6_K` 吞吐对比时须区分 greedy 校验与正常服务耗时。
-- Colab MCP 与源码编译/组件接入边界：单次 `execute_code` 存在约 180s 后端超时（超时会触发 `DEADLINE_EXCEEDED` / `KeyboardInterrupt`）且有每分钟请求限流（高频轮询会报 HTTP 429 `Quota exceeded for quota metric 'Execute Code requests'`；遇 429 时若 Tailscale 节点已上线可直接 HTTP 探测 `/health` 与 `/v1/models`），源码编译或长压测须用 `start_new_session=True` 后台进程加状态轮询，或按 60–120s 分批；稀疏克隆 Strata 含顶层文件（如 `engine/CMakeLists.txt`）时 `git sparse-checkout set` 须加 `--no-cone`；Glimmer `v0.2.49` 引擎日志（含 `[glimmer] inplace_tiled:` 与 `[glimmer] ready: ... tile_mib=`）位于 `~/.local/state/strata/launch/*.engine.log`（而非 `runtime/launch-*.server.log`）；本地组件 pin 位于 `<shape_root>/.updates/state.json`（非 `update-state.json`），`strata launch --set` 对引擎 CLI 参数用小写横杠（如 `draft-k=8`）、环境变量用全大写（如 `STRATA_GLIMMER_SLOT_CACHE_MIB=32768`）。
+- Colab MCP 与源码编译/组件接入边界：单次 `execute_code` 存在约 180s 后端超时（超时会触发 `DEADLINE_EXCEEDED` / `KeyboardInterrupt`）且有每分钟请求限流（高频轮询会报 HTTP 429 `Quota exceeded for quota metric 'Execute Code requests'`；`colab_strata.py` 已内置 429 退避重试并将下载/启动轮询放宽至 15s，遇 429 且 Tailscale 节点已上线时也可直接 HTTP 探测 `/health` 与 `/v1/models`），源码编译或长压测须用 `start_new_session=True` 后台进程加状态轮询，或按 60–120s 分批；稀疏克隆 Strata 含顶层文件（如 `engine/CMakeLists.txt`）时 `git sparse-checkout set` 须加 `--no-cone`；Glimmer `v0.2.49` 引擎日志（含 `[glimmer] inplace_tiled:` 与 `[glimmer] ready: ... tile_mib=`）位于 `~/.local/state/strata/launch/*.engine.log`（而非 `runtime/launch-*.server.log`）；本地组件 pin 位于 `<shape_root>/.updates/state.json`（非 `update-state.json`），`strata launch --set` 对引擎 CLI 参数用小写横杠（如 `draft-k=8`）、环境变量用全大写（如 `STRATA_GLIMMER_SLOT_CACHE_MIB=32768`）。
 - 公有云合规：Colab 仅处理脱敏数据，不上传未脱敏保密源码或真实内网凭据。
 
 ### 5. GCP G4（RTX PRO 6000）约束与排障边界

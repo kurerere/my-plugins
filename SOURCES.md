@@ -8,6 +8,7 @@
 - GDB、Shell 和 Armory 中的项目特例作为有条件的参考保留，不是通用默认值。
 - `commit` 合并原 `git-commit`、`ecsd-commit`；`refine-requirements` 原名 `features-full`。名称变化不代表安装器会自动删除旧入口。
 - `jj-performance-optimization`（原名 `performance-optimization`）、`jj-code-health`、`jj-competitor-parity` 与 `jj-product-excellence` 整理自外部工程与产品指南，已移除上游平台元数据与特定路径假设，改为手动触发并按本仓库规范整理。
+- `jj-learn` 整理自 Antigravity 内置 `/learn` 经验沉淀流程，已移除单平台制品与路径假设，补充跨会话记忆归类、源仓库分发边界与先提案后写入约束，改为手动触发并按本仓库规范整理。
 - `acoinfo-create-issure` 整理自 ecs_bugs 工作区的 Bug issue 文档模板与提单约定。
 - `sylixos-skill-audit` 用于复盘近期 Antigravity 与 Claude Code 会话中 `sylixos`/`sydb` 的缺陷与低效环节，在优化前后执行定量 A/B 对比验证后同步更新 `sylixos` 技能。
 - `sycc` 自 `sylixos` 拆分独立，维护纯 Rust 交叉编译工具集 `sycc`（`.sycc/config.toml`、命名多 Profile、分层只读依赖、`compile-db`、离线 ELF/ABI 校验及 Armory 打包发布）的用法与 ABI 边界。

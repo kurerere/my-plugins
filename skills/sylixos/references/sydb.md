@@ -10,10 +10,10 @@ python3 <SKILL_DIR>/scripts/sydb.py [--board <ip>] [--port 23987] [--token <tok>
 
 ## 生命周期与工作区
 
-- `ping`：返回 `version`、`arch`、`pid`、`caps`、`caps_names`。
+- `ping`：返回 `version`、`arch`、`pid`、`caps`、`caps_names`、`instance_id`（每进程随机 32 位十六进制）。
 - `bootstrap [--force] [--idle-timeout 1800]`：按架构检查或重推 `boardd-{arm64,x86_64}` 至 `/tmp/.sydb/boardd`。远端持有活跃 `lease` 时延迟升级并保留旧 `boardd`（`upgrade_deferred_by_lease: true`）；否则经 `.new` 暂存并清理同路径残留孤儿后切换。同板多 IP（如 LAN/Tailscale）自动发现并复用已有 token 状态，避免互杀与绕过 `lease`。`--idle-timeout 0` 关闭空闲自退。
 - `shutdown [--keep-files]`：优雅停机并清理同路径残留孤儿及同 token 别名状态；默认卸载 `board_probe.ko`、删除 `/tmp/sydb/*` 与 `/tmp/.sydb`，但自动跳过 `/proc/<pid>/modules` 中仍有活跃 ELF 映射的工作区并告警。收尾直接执行 `shutdown`，勿提前手动 `rm -r /tmp/.sydb`。
-- `reboot [--wait-ready 60] [--power-cmd CMD | --serial HOST:PORT] [--idle-timeout 1800]`：直连重启（`--serial` 发裸 `Ctrl-X`/`0x18` 热复位，`hostd` 运行时自动复用连接），等待 `new_pid != old_pid` 后刷新本地 state。
+- `reboot [--wait-ready 60] [--power-cmd CMD | --serial HOST:PORT] [--idle-timeout 1800]`：直连重启（`--serial` 发裸 `Ctrl-X`/`0x18` 热复位，`hostd` 运行时自动复用连接），优先以 `new_instance_id != old_instance_id` 判定新实例就绪（旧实例仍在线时不提前触发 `ensure_boardd`，兼容无 `instance_id` 的旧版 `boardd`），避免重启前后同 PID 误判超时或网络闪断误判已重启。
 - `lease <status|acquire|renew|release> [--owner STR] [--id STR] [--note STR] [--ttl-ms 60000]`：纯内存态租约，有效期内阻止空闲自退；冲突返回 `EBUSY` 及持有者信息，`boardd` 重启清空。
 - `tmp create [ws_id]` / `tmp ls` / `tmp rm [ws_id] [--all] [--force]` / `tmp clean [--force]`：管理 `/tmp/sydb/<id>`；配合 `--workspace <id>` 时相对路径映射至此。`rm`/`clean` 默认跳过存在活跃 ELF 映射的工作区并告警（防 ramfs 复用 `st_ino` 污染新 ELF），确需强删传 `--force`。进程刚正常退出的数毫秒内内核异步回收可能尚未卸完 `/proc/<pid>/modules`，立即 `tmp rm` 会返回 `workspaces_skipped > 0`；做零残留断言的调用方应对 `workspaces_skipped > 0` 做短退避重试（如 `50ms × 20`）后再判定泄露。
 - `daemon start | stop [--force] | status`：管理宿主 `hostd.sock` 长连接池。仅对只读幂等请求重连重试（默认超时 `30s`，可由 `SYDB_TIMEOUT` 覆盖），不重放写/执行/控制与 `lease` 请求。`stop` 在有在途 RPC 时默认拒绝并返回 `busy: true`（退出码 `1`），确认无他人在跑才用 `--force`。断连、`stop --force` 或 `shutdown` 会沿链路 `SIGKILL` 回收在途 `exec` 进程组。

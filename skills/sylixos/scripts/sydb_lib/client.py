@@ -359,6 +359,7 @@ class BoardClient:
             "pid": proto.tlv_get_u32(items, proto.TAG_PID),
             "caps": caps,
             "caps_names": caps_names(caps),
+            "instance_id": proto.tlv_get_str(items, proto.TAG_INSTANCE_ID),
         }
 
     def mem_info(self) -> dict:

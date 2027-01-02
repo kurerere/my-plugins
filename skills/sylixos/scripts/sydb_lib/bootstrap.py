@@ -253,6 +253,38 @@ def _resolve_board_conn(host: str, port: int, token: str, user: str, password: s
     return use_user, use_pass, saved, use_token, use_port
 
 
+def _decode_ping_info(items: list[tuple[int, bytes]]) -> dict:
+    return {
+        "version": proto.tlv_get_u32(items, proto.TAG_VERSION),
+        "arch": proto.tlv_get_str(items, proto.TAG_ARCH),
+        "pid": proto.tlv_get_u32(items, proto.TAG_PID),
+        "caps": proto.tlv_get_u32(items, proto.TAG_CAPS),
+        "instance_id": proto.tlv_get_str(items, proto.TAG_INSTANCE_ID),
+    }
+
+
+def _is_same_boardd_instance(
+    old_pid: int,
+    old_instance_id: str,
+    old_token: str,
+    new_pid: int,
+    new_instance_id: str,
+    new_token: str,
+    bootstrapped: bool,
+) -> bool:
+    if old_pid <= 0 and not old_instance_id:
+        return False
+    if old_instance_id and new_instance_id:
+        return new_instance_id == old_instance_id
+    if bootstrapped:
+        return False
+    if old_token and new_token and new_token != old_token:
+        return False
+    if old_pid > 0 and new_pid > 0 and new_pid != old_pid:
+        return False
+    return True
+
+
 def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) -> dict | None:
     try:
         res = _send_with_auth(
@@ -272,12 +304,7 @@ def probe_boardd(host: str, port: int, token: str = "", timeout: float = 1.5) ->
         if flags & proto.FLAG_ERROR:
             return None
         items = proto.decode_tlv(payload)
-        return {
-            "version": proto.tlv_get_u32(items, proto.TAG_VERSION),
-            "arch": proto.tlv_get_str(items, proto.TAG_ARCH),
-            "pid": proto.tlv_get_u32(items, proto.TAG_PID),
-            "caps": proto.tlv_get_u32(items, proto.TAG_CAPS),
-        }
+        return _decode_ping_info(items)
     except Exception:
         return None
 
@@ -322,12 +349,7 @@ def _probe_boardd_with_candidates(
         if flags & proto.FLAG_ERROR:
             return None
         items = proto.decode_tlv(payload)
-        info = {
-            "version": proto.tlv_get_u32(items, proto.TAG_VERSION),
-            "arch": proto.tlv_get_str(items, proto.TAG_ARCH),
-            "pid": proto.tlv_get_u32(items, proto.TAG_PID),
-            "caps": proto.tlv_get_u32(items, proto.TAG_CAPS),
-        }
+        info = _decode_ping_info(items)
         return info, matched[0], matched[1]
     except Exception:
         return None
@@ -906,6 +928,8 @@ def reboot_and_wait(
             if not saved:
                 saved = dict(alias_state)
     old_pid = int(old_info.get("pid", 0)) if old_info is not None else 0
+    old_instance_id = str(old_info.get("instance_id", "") or "") if old_info is not None else ""
+    old_token = use_token if old_info is not None else ""
     old_arch = (
         normalize_arch(arch)
         or (normalize_arch(old_info.get("arch", "")) if old_info is not None else "")
@@ -962,8 +986,24 @@ def reboot_and_wait(
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         if not (_tcp_port_open(host, 23, timeout=0.5) or _tcp_port_open(host, use_port, timeout=0.5)):
+            saw_disconnect = True
             time.sleep(0.3)
             continue
+        if not saw_disconnect and (old_pid > 0 or old_instance_id):
+            cur = probe_boardd(host, use_port, old_token, timeout=0.5)
+            if cur is None:
+                saw_disconnect = True
+            elif _is_same_boardd_instance(
+                old_pid,
+                old_instance_id,
+                old_token,
+                int(cur.get("pid", 0)),
+                str(cur.get("instance_id", "") or ""),
+                old_token,
+                False,
+            ):
+                time.sleep(0.3)
+                continue
         try:
             res = ensure_boardd(
                 host,
@@ -977,7 +1017,17 @@ def reboot_and_wait(
             )
             info = res.get("info") or {}
             new_pid = int(info.get("pid", 0))
-            if old_pid > 0 and new_pid == old_pid:
+            new_instance_id = str(info.get("instance_id", "") or "")
+            new_token = str(res.get("token") or "")
+            if _is_same_boardd_instance(
+                old_pid,
+                old_instance_id,
+                old_token,
+                new_pid,
+                new_instance_id,
+                new_token,
+                bool(res.get("bootstrapped")),
+            ):
                 time.sleep(0.3)
                 continue
             new_arch = normalize_arch(info.get("arch", "")) or res.get("arch", "") or old_arch
@@ -994,6 +1044,8 @@ def reboot_and_wait(
                 "ok": True,
                 "old_pid": old_pid,
                 "new_pid": new_pid,
+                "old_instance_id": old_instance_id,
+                "new_instance_id": new_instance_id,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 "arch": new_arch,
                 "port": res["port"],
@@ -1010,4 +1062,5 @@ def reboot_and_wait(
             time.sleep(0.5)
 
     detail = f": {last_err}" if last_err is not None else ""
-    raise TimeoutError(f"board {host} did not become ready within {wait_ready}s (old_pid={old_pid}){detail}")
+    old_id_part = f", old_instance_id={old_instance_id}" if old_instance_id else ""
+    raise TimeoutError(f"board {host} did not become ready within {wait_ready}s (old_pid={old_pid}{old_id_part}){detail}")

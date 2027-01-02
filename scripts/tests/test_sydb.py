@@ -213,6 +213,55 @@ class TestSydbSkill(unittest.TestCase):
         self.assertEqual(attempts["n"], 3)
         self.assertEqual(res["new_pid"], 77)
 
+    def test_reboot_same_pid_instance_id_and_legacy_fallback(self):
+        old_id = "a" * 32
+        new_id = "b" * 32
+        with (
+            mock.patch.object(bootstrap, "load_board_state", return_value={"token": "t1", "port": 23987, "arch": "arm64"}),
+            mock.patch.object(bootstrap, "save_board_state"),
+            mock.patch.object(bootstrap, "probe_boardd", return_value={"pid": 4, "arch": "arm64", "instance_id": old_id}),
+            mock.patch.object(bootstrap, "_boardd_shell_best_effort"),
+            mock.patch.object(bootstrap, "_tcp_port_open", side_effect=[False, True]),
+            mock.patch.object(
+                bootstrap,
+                "ensure_boardd",
+                return_value={
+                    "host": "10.0.0.1",
+                    "port": 23987,
+                    "token": "t1",
+                    "arch": "arm64",
+                    "bootstrapped": False,
+                    "info": {"pid": 4, "arch": "arm64", "instance_id": new_id},
+                },
+            ),
+            mock.patch.object(bootstrap.time, "sleep"),
+        ):
+            res = bootstrap.reboot_and_wait("10.0.0.1", wait_ready=20.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["old_pid"], 4)
+        self.assertEqual(res["new_pid"], 4)
+        self.assertEqual(res["old_instance_id"], old_id)
+        self.assertEqual(res["new_instance_id"], new_id)
+
+        ensure_results = iter([
+            {"host": "10.0.0.1", "port": 23987, "token": "t1", "arch": "arm64", "bootstrapped": False, "info": {"pid": 4, "arch": "arm64"}},
+            {"host": "10.0.0.1", "port": 23987, "token": "t2", "arch": "arm64", "bootstrapped": True, "info": {"pid": 4, "arch": "arm64"}},
+        ])
+        with (
+            mock.patch.object(bootstrap, "load_board_state", return_value={"token": "t1", "port": 23987, "arch": "arm64"}),
+            mock.patch.object(bootstrap, "probe_boardd", return_value={"pid": 4, "arch": "arm64"}),
+            mock.patch.object(bootstrap, "_boardd_shell_best_effort"),
+            mock.patch.object(bootstrap, "_tcp_port_open", side_effect=[False, True, True]),
+            mock.patch.object(bootstrap, "ensure_boardd", side_effect=lambda *a, **kw: next(ensure_results)),
+            mock.patch.object(bootstrap.time, "sleep"),
+        ):
+            res_legacy = bootstrap.reboot_and_wait("10.0.0.1", wait_ready=20.0)
+        self.assertTrue(res_legacy["ok"])
+        self.assertEqual(res_legacy["old_pid"], 4)
+        self.assertEqual(res_legacy["new_pid"], 4)
+        self.assertEqual(res_legacy["old_instance_id"], "")
+        self.assertEqual(res_legacy["new_instance_id"], "")
+
     def test_sync_dir_cold_fast_path_and_cli_timeout_options(self):
         cli = client_mod.BoardClient("127.0.0.1", 23987, timeout=30.0)
         sent_batches = []
